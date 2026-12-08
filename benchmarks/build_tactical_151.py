@@ -3,9 +3,11 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import sys
 import re
 
-from match_151 import CELLS, SGF_MOVE, SIZE, five, load_positions
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from engine.tactical_positions import CELLS, SGF_MOVE, SIZE, five, load_positions
 
 SOURCE_COMMIT = "74ea47e6c2e584cce1f6014cda4141a8a70ffbbf"
 SOURCE_HASHES = {

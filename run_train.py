@@ -36,13 +36,13 @@ def main():
     parser.add_argument("--steps", type=int, default=1000)
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--eval-interval", type=int, default=2000, help="0 disables the background Arena")
-    parser.add_argument("--eval-sims", type=int, default=64, help="MCGS simulations per move in background Arena")
-    parser.add_argument("--eval-max-seconds", type=float, default=300, help="Wall-time budget for one background evaluation")
-    parser.add_argument("--eval-champ-games", type=int, default=160)
-    parser.add_argument("--eval-bot-games", type=int, default=20)
-    parser.add_argument("--eval-board-size", type=int, help="Override Arena/Killer evaluation board size (default: stage canonical size)")
-    parser.add_argument("--killer-eval-puzzles", type=int, default=32)
-    parser.add_argument("--killer-eval-sims", type=int, default=128)
+    parser.add_argument("--eval-sims", type=int, default=1200, help="MCGS simulations per move for both evaluations")
+    parser.add_argument("--eval-champ-games", type=int, default=40)
+    parser.add_argument("--eval-bot-games", type=int, default=40)
+    parser.add_argument("--eval-board-size", type=int, help="Override the main Arena board size (default: stage canonical size)")
+    parser.add_argument("--killer-eval-suite", type=Path, help="Directory with the 151-position manifest (default: build/positions151)")
+    parser.add_argument("--killer-eval-puzzles", type=int, default=151, help="How many suite positions to use for the Rapfi blind track")
+    parser.add_argument("--killer-eval-sims", type=int, help="Killer simulation override (default: --eval-sims)")
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--muon-lr", type=float, default=None, help="Muon learning rate (defaults to --lr)")
     parser.add_argument("--optimizer", choices=("adamw", "muon"), default="muon")
@@ -78,10 +78,10 @@ def main():
         if not 0 <= args.proof_guide_evals <= 8:
             parser.error("proof guide evaluation count must be in [0, 8]")
         os.environ["GOMOKU_PROOF_GUIDE_EVALS"] = str(args.proof_guide_evals)
-    if not 0 < args.eval_max_seconds < float("inf") or min(args.eval_sims, args.killer_eval_sims) < 1:
-        parser.error("evaluation time and simulations must be positive and finite")
-    if args.killer_eval_puzzles < 0 or any(n < 0 or n % 2 for n in (args.eval_champ_games, args.eval_bot_games)):
-        parser.error("evaluation game counts must be nonnegative even integers; puzzle count must be nonnegative")
+    if args.eval_sims < 1 or (args.killer_eval_sims is not None and args.killer_eval_sims < 1):
+        parser.error("evaluation simulations must be positive")
+    if not 0 <= args.killer_eval_puzzles <= 151 or any(n < 0 or n % 2 for n in (args.eval_champ_games, args.eval_bot_games)):
+        parser.error("evaluation game counts must be nonnegative even integers; puzzle count must be in [0, 151]")
     if args.eval_board_size is not None and not 5 <= args.eval_board_size <= 25:
         parser.error("evaluation board size must be in [5, 25]")
     if args.checkpoint_dir is not None:
@@ -104,9 +104,9 @@ def main():
             fast_sims=args.fast_sims, deep_sims=args.deep_sims, eval_sims=args.eval_sims,
             full_search_prob=args.full_search_prob,
             warmup_samples=args.warmup_samples, source_mode=args.source, eval_device=args.eval_device,
-            eval_max_seconds=args.eval_max_seconds, eval_champ_games=args.eval_champ_games,
+            eval_champ_games=args.eval_champ_games,
             eval_bot_games=args.eval_bot_games, eval_board_size=args.eval_board_size, killer_eval_puzzles=args.killer_eval_puzzles,
-            killer_eval_sims=args.killer_eval_sims,
+            killer_eval_sims=args.killer_eval_sims, killer_eval_suite=args.killer_eval_suite,
             self_play_workers=args.self_play_workers, keep_champions=args.keep_champions, local_stem=args.local_stem,
         )
         try:

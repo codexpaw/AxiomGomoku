@@ -20,7 +20,7 @@ from mcgs.pure_mcgs import PureMCGS
 from model.feature_encoder import GomokuFeatureEncoder
 from model.gomoku_transformer import KataGoGomokuNet
 from model.killer_net import GomokuKillerNet
-from training.arena_stats import paired_sprt
+from training.arena_stats import paired_randomization, paired_sprt
 from training.killer_replay_buffer import KillerReplayBuffer
 from training.killer_trainer import _blind_promotion, _duel_sensitivity, _parse_stone_string
 from training.muon import MuonAdamWCompoundOptimizer
@@ -792,12 +792,14 @@ class Training(unittest.TestCase):
         with patch.object(pool, "get_thread_tss_solver", return_value=mock):
             self.assertIsNone(pool._make_arena_opening(9, random.Random(9714)))
 
-    def test_arena_default_budget_can_trigger_sprt_promotion(self):
+    def test_arena_default_budget_can_trigger_fixed_sample_promotion(self):
         sig = inspect.signature(OpponentPool.evaluate_arena)
         default_champ_games = sig.parameters["champ_games"].default
-        self.assertGreaterEqual(default_champ_games, 100)
-        perfect = paired_sprt([0, 0, 0, 0, default_champ_games // 2])
+        self.assertEqual(default_champ_games, 40)
+        perfect = paired_randomization([0, 0, 0, 0, default_champ_games // 2])
         self.assertEqual(perfect["decision"], "accept_h1")
+        self.assertEqual(perfect["p_win"], 2 ** -20)
+        self.assertEqual(paired_randomization([0, 0, 20, 0, 0])["decision"], "inconclusive")
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA Graph parity requires CUDA")
     def test_search_cuda_graph_replays_updated_weights(self):

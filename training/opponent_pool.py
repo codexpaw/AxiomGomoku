@@ -24,7 +24,7 @@ from engine.heuristic_bot import HeuristicBot
 from model.feature_encoder import GomokuFeatureEncoder
 from model.gomoku_transformer import KataGoGomokuNet
 from mcgs.pure_mcgs import PureMCGS as BatchedMCGS
-from training.arena_stats import paired_sprt
+from training.arena_stats import paired_randomization, paired_sprt
 
 
 class OpponentPool:
@@ -587,30 +587,28 @@ class OpponentPool:
                 return board
         return None
 
-    def evaluate_arena(self, board_size=15, sims=1400, champ_games=200, bot_games=20,
+    def evaluate_arena(self, board_size=15, sims=1200, champ_games=40, bot_games=40,
                        batch_k=16, eval_temperature=0.0, eval_lambda=1.0, stop_event=None,
-                       sprt_elo0=0.0, sprt_elo1=50.0, prior_pairs=None, opening_seed=None):
-        """Evaluate color-swapped pairs with Pentanomial SPRT early stopping."""
+                       sprt_elo0=0.0, sprt_elo1=50.0, opening_seed=None):
+        """Play all requested opening pairs and apply an exact fixed-sample test."""
         if champ_games < 0 or bot_games < 0 or champ_games % 2 or bot_games % 2:
             raise ValueError("Arena game counts must be nonnegative even integers")
         champion = (BatchedMCGS(self.champion_model, self.encoder, self.device)
                     if self.champion_model is not None else None)
 
         def play_pairs(games, opponent, versus_bot):
-            old = prior_pairs if not versus_bot else None
-            counts = list(old["champ_pentanomial"]) if old else [0] * 5
-            wins, draws, losses = (tuple(old["champ_" + key] for key in ("wins", "draws", "losses"))
-                                    if old else (0, 0, 0))
-            for index in range(sum(counts), games // 2):
+            counts = [0] * 5
+            wins = draws = losses = 0
+            for index in range(games // 2):
                 if stop_event is not None and stop_event.is_set():
-                    return (wins, draws, losses, counts) if getattr(stop_event, "expired", lambda: False)() else None
+                    return None
                 rng = (random.Random((opening_seed << 17) + 2 * index + versus_bot)
                        if opening_seed is not None else random)
                 opening = self._make_arena_opening(board_size, rng, stop_event)
                 if opening is None:
                     if stop_event is not None and stop_event.is_set():
-                        return (wins, draws, losses, counts) if getattr(stop_event, "expired", lambda: False)() else None
-                    break  # No verified pair; do not count an unchecked opening.
+                        return None
+                    raise RuntimeError(f"Could not generate verified Arena opening {index + 1}")
                 pair = 0
                 outcomes = []
                 for color in (1, -1):
@@ -619,7 +617,7 @@ class OpponentPool:
                     opponent.clear_cache() if versus_bot else opponent.clear_transposition_table()
                     while not board.is_game_over:
                         if stop_event is not None and stop_event.is_set():
-                            return (wins, draws, losses, counts) if getattr(stop_event, "expired", lambda: False)() else None
+                            return None
                         if versus_bot and board.current_player != color:
                             move = opponent.select_move(board)
                         else:
@@ -631,7 +629,7 @@ class OpponentPool:
                                     target_size=board_size, anneal_lambda=eval_lambda, batch_k=batch_k, **cancel_arg,
                                 )
                             except SearchCancelled:
-                                return (wins, draws, losses, counts) if getattr(stop_event, "expired", lambda: False)() else None
+                                return None
                             move = divmod(self._choose_search_move(policy, eval_temperature), board_size)
                         board.step(*move)
                     if board.winner == color:
@@ -646,8 +644,6 @@ class OpponentPool:
                 draws += outcomes.count(1)
                 losses += outcomes.count(0)
                 counts[pair] += 1
-                if not versus_bot and index >= 9 and paired_sprt(counts, elo0=sprt_elo0, elo1=sprt_elo1)["decision"] != "inconclusive":
-                    break
             return wins, draws, losses, counts
 
         # Both the candidate graph and the Rapfi protocol session are stateful.
@@ -665,7 +661,7 @@ class OpponentPool:
             wins, draws, losses, _ = result
             return (wins + 0.5 * draws) / max(1, wins + draws + losses)
 
-        promotion = paired_sprt(champ[3], elo0=sprt_elo0, elo1=sprt_elo1)
+        promotion = paired_randomization(champ[3])
         champ_score = score(champ)
         bot_score = score(bot)
         return {
@@ -678,5 +674,6 @@ class OpponentPool:
             "champ_wins": champ[0], "champ_draws": champ[1], "champ_losses": champ[2], "champ_total": sum(champ[:3]),
             "bot_wins": bot[0], "bot_draws": bot[1], "bot_losses": bot[2], "bot_total": sum(bot[:3]),
             "champ_pentanomial": champ[3], "bot_pentanomial": bot[3],
-            "sprt": promotion,
+            "champion_test": promotion,
+            "sprt": paired_sprt(champ[3], elo0=sprt_elo0, elo1=sprt_elo1),
         }

@@ -122,13 +122,10 @@ def test_killer_blind_cancelled_mid_search_is_not_a_loss(monkeypatch,tmp_path):
     assert cleanup==["closed"]
 
 
-def test_killer_duel_deadline_discards_partial_pair(monkeypatch,tmp_path):
+def test_killer_duel_cancellation_discards_partial_pair(monkeypatch, tmp_path):
     from types import SimpleNamespace
     from training import killer_trainer as kt
-    class Stop:
-        deadline=100.
-        def is_set(self): return False
-    clock=[0.]
+    stop = threading.Event()
     def missing(*args,**kwargs): raise FileNotFoundError
     class FakeModel(torch.nn.Linear):
         def load_checkpoint_state_dict(self, state):
@@ -137,22 +134,19 @@ def test_killer_duel_deadline_discards_partial_pair(monkeypatch,tmp_path):
     class FakeMCGS:
         def __init__(self,*args,**kwargs): pass
         def clear_transposition_table(self): pass
-        def search(self,*args,**kwargs):
-            stop=kwargs["stop_event"]
-            assert not stop.is_set()
-            # Current task is evaluated with a 45% sub-deadline.
-            clock[0]=46.
-            assert stop.is_set()
+        def search(self, board, *, stop_event, **_kwargs):
+            assert stop_event is stop and not stop.is_set()
+            if not board.move_history:
+                return None, None, 40
+            stop.set()
             raise SearchCancelled("MCGS search cancelled")
     monkeypatch.setattr(kt,"KillerMCGS",FakeMCGS)
     monkeypatch.setattr(kt,"HeuristicBot",missing)
     monkeypatch.setattr(kt,"GomokuKillerNet",make_model)
-    monkeypatch.setattr(kt,"time",SimpleNamespace(monotonic=lambda:clock[0]))
     net=make_model()
     torch.save({"model_state":net.state_dict()},tmp_path/"killer_net_best.pt")
     t=SimpleNamespace(puzzle_pool={9:[(np.zeros((9,9),np.int8),1)]},
                       save_dir=tmp_path,raw_model=net,step_count=3)
     got=kt.KillerTrainer.evaluate_tactical_suite(t,board_size=9,
-        num_puzzles=1,num_duels=1,snapshot=net,stop_event=Stop())
-    assert got["duel_games"]==0 and got["duel_unresolved_pairs"]==1
-    assert not got["is_promoted"] and not got.get("error")
+        num_puzzles=1,num_duels=1,snapshot=net,stop_event=stop)
+    assert got == {"cancelled": True, "is_promoted": False}

@@ -13,13 +13,11 @@ Includes:
 from typing import Dict, Optional, Any
 from pathlib import Path
 from contextlib import nullcontext
-from types import SimpleNamespace
 import json
 import math
 import re
 from urllib.parse import urlsplit
 import random
-import time
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -29,6 +27,7 @@ from model.killer_net import GomokuKillerNet
 from engine.gomoku_board import GomokuBoard
 from engine.gomoku_cpp import SearchCancelled
 from engine.position_records import sgf_positions
+from engine.tactical_positions import KILLER_SUITE_POSITIONS, SIZE, load_positions
 from engine.heuristic_bot import HeuristicBot
 from mcgs.killer_mcgs import KillerMCGS
 from runtime_config import precision, project_path
@@ -415,15 +414,20 @@ class KillerTrainer:
     def evaluate_tactical_suite(
         self,
         board_size: int = 15,
-        num_puzzles: int = 200,
-        num_simulations: int = 1400,
-        num_duels: int = 32,
+        num_puzzles: int = KILLER_SUITE_POSITIONS,
+        num_simulations: int = 1200,
+        num_duels: int = KILLER_SUITE_POSITIONS,
         model_lock: Optional[Any] = None,
         snapshot: Optional[GomokuKillerNet] = None,
-        stop_event=None, *, snapshot_step=None,
+        stop_event=None, *, snapshot_step=None, suite_dir=None,
     ) -> Dict[str, Any]:
         """Evaluate paired completed games and blind-solve evidence separately."""
-        puzzles = self.puzzle_pool.get(board_size, ())
+        if suite_dir is None:
+            puzzles = self.puzzle_pool.get(board_size, ())
+        else:
+            board_size = SIZE
+            puzzles = tuple((np.asarray(case.board, dtype=np.int32).reshape(SIZE, SIZE), 1)
+                            for case in load_positions(Path(suite_dir)))
         if not puzzles:
             return {"cand_acc": 0.0, "champ_acc": 0.0, "composite_cand": 0.0, "total": 0}
 
@@ -470,7 +474,6 @@ class KillerTrainer:
         # =========================================================================
         cand_duel_wins = champ_duel_wins = duel_draws = total_duels = 0
         duel_pentanomial = [0, 0, 0, 0, 0]
-        unresolved_pairs = 0
         duel_subset = random.Random(board_size + 1000).sample(
             puzzles, min(num_duels, len(puzzles)),
         ) if champ_mcgs is not None else []
@@ -478,18 +481,7 @@ class KillerTrainer:
         def stopped():
             return stop_event is not None and stop_event.is_set()
 
-        outer_deadline = getattr(stop_event, "deadline", None)
-        duel_deadline = outer_deadline
-        if outer_deadline is not None and num_puzzles:
-            now = time.monotonic()
-            duel_deadline = now + max(0.0, outer_deadline - now) * 0.45
-
-        def duel_expired():
-            return duel_deadline is not None and time.monotonic() >= duel_deadline
-
-        duel_cancel = ({"stop_event": SimpleNamespace(is_set=lambda: stopped() or duel_expired())}
-                       if stop_event is not None or duel_deadline is not None else {})
-        blind_cancel = {"stop_event": stop_event} if stop_event is not None else {}
+        cancel_arg = {"stop_event": stop_event} if stop_event is not None else {}
 
         def play_duel(grid, attacker, candidate_color):
             board = GomokuBoard(size=board_size)
@@ -498,52 +490,37 @@ class KillerTrainer:
             board.compute_zobrist_hash()
             cand_mcgs.clear_transposition_table()
             champ_mcgs.clear_transposition_table()
-            for _ in range(min(32, int(np.count_nonzero(grid == 0)))):
-                if stopped() or duel_expired():
-                    break
+            while not board.is_game_over:
+                if stopped():
+                    raise SearchCancelled("Killer duel cancelled")
                 engine = cand_mcgs if board.current_player == candidate_color else champ_mcgs
-                try:
-                    _, _, move = engine.search(board, num_simulations=num_simulations, **duel_cancel)
-                except SearchCancelled:
-                    return None  # A partial game never contributes to a completed pair.
+                _, _, move = engine.search(board, num_simulations=num_simulations, **cancel_arg)
                 if not 0 <= move < board_size * board_size or not board.is_legal_move(*divmod(move, board_size)):
-                    break
+                    raise ValueError("Invalid tactical duel move")
                 board.step(*divmod(move, board_size))
-                if board.is_game_over:
-                    return 1 if board.winner == 0 else (2 if board.winner == candidate_color else 0)
-            return None
+            return 1 if board.winner == 0 else (2 if board.winner == candidate_color else 0)
 
-        attempted_pairs = 0
-        with torch.no_grad():
-            for grid, attacker in duel_subset:
-                if stopped():
-                    return {"cancelled": True, "is_promoted": False}
-                if duel_expired():
-                    break
-                attempted_pairs += 1
-                a = play_duel(grid, attacker, attacker)
-                b = play_duel(grid, attacker, -attacker)
-                if stopped():
-                    return {"cancelled": True, "is_promoted": False}
-                if a is None or b is None:
-                    unresolved_pairs += 1
-                    continue
-                duel_pentanomial[a + b] += 1
-                cand_duel_wins += (a == 2) + (b == 2)
-                champ_duel_wins += (a == 0) + (b == 0)
-                duel_draws += (a == 1) + (b == 1)
-                total_duels += 2
-                if (not unresolved_pairs and total_duels >= 20
-                        and paired_sprt(duel_pentanomial)["decision"] != "inconclusive"):
-                    break
+        try:
+            with torch.no_grad():
+                for grid, attacker in duel_subset:
+                    a = play_duel(grid, attacker, attacker)
+                    b = play_duel(grid, attacker, -attacker)
+                    duel_pentanomial[a + b] += 1
+                    cand_duel_wins += (a == 2) + (b == 2)
+                    champ_duel_wins += (a == 0) + (b == 0)
+                    duel_draws += (a == 1) + (b == 1)
+                    total_duels += 2
+        except SearchCancelled:
+            return {"cancelled": True, "is_promoted": False}
+        except (OSError, ValueError, RuntimeError) as error:
+            return {"error": str(error), "is_promoted": False}
 
-        unplayed_pairs = len(duel_subset) - attempted_pairs if duel_expired() else 0
-        duel_sprt = _duel_sensitivity(duel_pentanomial, unresolved_pairs + unplayed_pairs)
+        duel_sprt = _duel_sensitivity(duel_pentanomial, 0)
         s_duel = (cand_duel_wins + 0.5 * duel_draws) / total_duels if total_duels else 0.5
         s_champ_duel = (champ_duel_wins + 0.5 * duel_draws) / total_duels if total_duels else 0.5
 
         # =========================================================================
-        # Track 2: 200 Blind Test Puzzles Exam vs time-limited Rapfi
+        # Track 2: Blind test against Rapfi
         # =========================================================================
         k = min(num_puzzles, len(puzzles))
         sampled = random.Random(board_size).sample(puzzles, k)
@@ -552,10 +529,9 @@ class KillerTrainer:
         cand_only = 0
         champ_only = 0
         total_puzzles = len(sampled)
-        max_solve_plies = 20
 
         try:
-            defender_bot = HeuristicBot(randomness=0.0)
+            defender_bot = HeuristicBot(randomness=0.0) if sampled else None
         except FileNotFoundError:
             defender_bot = None
             print("⚠️ [Track 2 Skipped] RAPFI25 binary unavailable; scoring Killer evaluation on Track 1 Duel only.")
@@ -568,18 +544,17 @@ class KillerTrainer:
             defender_bot.clear_cache()
             mcgs_engine.clear_transposition_table()
 
-            for _ in range(max_solve_plies):
-                if b.is_game_over or (stop_event is not None and stop_event.is_set()):
-                    break
+            while not b.is_game_over:
+                if stopped():
+                    raise SearchCancelled("Killer blind evaluation cancelled")
                 if b.current_player == attacker_side:
-                    _, _, mv = mcgs_engine.search(b, num_simulations=num_simulations, **blind_cancel)
+                    _, _, mv = mcgs_engine.search(b, num_simulations=num_simulations, **cancel_arg)
                     if not 0 <= mv < board_size * board_size or not b.is_legal_move(*divmod(mv, board_size)):
                         raise ValueError("Invalid tactical candidate move")
                     b.step(mv // board_size, mv % board_size)
                     if b.winner == attacker_side:
                         return True
                 else:
-                    # 6-ply Minimax Defender Move
                     def_r, def_c = defender_bot.select_move(b)
                     if not b.is_legal_move(def_r, def_c):
                         raise ValueError("Invalid tactical defender move")
@@ -626,7 +601,7 @@ class KillerTrainer:
         mcnemar_p = _mcnemar_one_sided_p(cand_only, champ_only)
         label = f"step {snapshot_step}" if snapshot_step is not None else "external snapshot"
         print(f"\n🗡️ [Killer Tactical Evaluation Summary @ {label}]")
-        print(f"   • 轨 1 (换座对弈): 候选得分 {s_duel*100:.1f}% | {cand_duel_wins} 胜 / {duel_draws} 和 / {champ_duel_wins} 负；{unresolved_pairs} 对未决、{unplayed_pairs} 对未开赛 | 得分下界 {duel_sprt['score_lower']:.1%} | {duel_sprt['decision']} (LLR={duel_sprt['llr']:.2f})")
+        print(f"   • 轨 1 (换座对弈): 候选得分 {s_duel*100:.1f}% | {cand_duel_wins} 胜 / {duel_draws} 和 / {champ_duel_wins} 负 | 得分下界 {duel_sprt['score_lower']:.1%} | {duel_sprt['decision']} (LLR={duel_sprt['llr']:.2f})")
         if defender_bot is not None:
             print(f"   • 轨 2 (盲测破题率): 候选 = {s_cand_solve*100:.1f}% ({cand_solved}/{total_puzzles}) vs 擂主 = {s_champ_solve*100:.1f}% | Paired +{cand_only}/-{champ_only} (McNemar p={mcnemar_p:.4f})")
         print(f"   • 综合加权得分 (Composite): 候选 = {cand_composite*100:.1f} 分 vs 擂主 = {champ_composite*100:.1f} 分")
@@ -662,6 +637,9 @@ class KillerTrainer:
             "evaluated_step": snapshot_step,
             "cand_duel": s_duel,
             "champ_duel": s_champ_duel,
+            "blind_puzzles": total_puzzles if defender_bot is not None else 0,
+            "cand_solved": cand_solved,
+            "champ_solved": champ_solved,
             "cand_solve": s_cand_solve,
             "champ_solve": s_champ_solve,
             "cand_composite": cand_composite,
@@ -673,8 +651,10 @@ class KillerTrainer:
             "mcnemar_p": mcnemar_p,
             "duel_games": total_duels,
             "duel_draws": duel_draws,
-            "duel_unresolved_pairs": unresolved_pairs,
-            "duel_unplayed_pairs": unplayed_pairs,
+            "duel_unresolved_pairs": 0,
+            "duel_unplayed_pairs": 0,
+            "board_size": board_size,
+            "num_simulations": num_simulations,
             "is_promoted": is_promoted,
         }
         if snapshot is None:

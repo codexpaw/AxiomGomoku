@@ -34,3 +34,28 @@ def paired_sprt(counts, elo0=0.0, elo1=50.0, alpha=0.05, beta=0.05):
     elif llr <= math.log(beta / (1 - alpha)):
         decision = "accept_h0"
     return {"llr": llr, "decision": decision, "pairs": total}
+
+
+def paired_randomization(counts, alpha=0.05):
+    """Exact fixed-sample test under exchangeability within each opening pair."""
+    pairs = sum(counts)
+    observed = sum((score - 2) * count for score, count in enumerate(counts))
+    # The centered paired scores have magnitudes 0, 1 or 2. Under the null,
+    # swapping the candidate and incumbent independently flips each sign.
+    distribution = {0: 1}
+    for magnitude, count in ((1, counts[1] + counts[3]), (2, counts[0] + counts[4])):
+        for _ in range(count):
+            next_distribution = {}
+            for score, multiplicity in distribution.items():
+                for signed in (score - magnitude, score + magnitude):
+                    next_distribution[signed] = next_distribution.get(signed, 0) + multiplicity
+            distribution = next_distribution
+    assignments = sum(distribution.values())
+    p_win = sum(n for score, n in distribution.items() if score >= observed) / assignments
+    p_loss = sum(n for score, n in distribution.items() if score <= observed) / assignments
+    decision = "inconclusive"
+    if observed > 0 and p_win <= alpha:
+        decision = "accept_h1"
+    elif observed < 0 and p_loss <= alpha:
+        decision = "accept_h0"
+    return {"p_win": p_win, "p_loss": p_loss, "decision": decision, "pairs": pairs}

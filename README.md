@@ -56,7 +56,7 @@ flowchart TD
 2. **搜索并写入回放**。默认快速手走 20 次模拟的 Gumbel 搜索，开局探索阶段与之后约 10% 的手走 1,400 次模拟的 PUCT 深搜。根节点战术检查可直接写入已证结果。快速和深搜都有各自的搜索策略目标，训练按有效策略权重采样。有效深搜 Q 还可参与价值目标。
 3. **更新 Transformer**。主网默认 12 层、宽度 256、8 个注意力头。主输入包含双方占用、行棋信息、合法格、局部密度和棋盘有效范围。方向卷积前端沿横、竖和两条斜线提取棋型，随后用 3×3 空间卷积融合交叉威胁。主干使用 Q/K RMS 归一化、SwiGLU，以及交替的可学习二维 RoPE 与无 RoPE 层。
 4. **训练多个头**。策略头在合法点上学习搜索分布。胜、和、负（WDL）头从 Transformer 主干 token 经可学习的空间读出得到三分类 logits，以交叉熵拟合价值目标。深搜 Q 可用时，价值标签保留 75% 的实际结果与 25% 的搜索教师分布，和棋概率保留在 WDL 标签中。进入搜索的神经价值为 `P(win) - P(loss)`。另有剩余步数、搜索 Q、未来占用与颜色、终局归属和下一棋型位置等辅助预测。
-5. **发布推理权重与评估**。完成的主对局发放优化步配额，训练权重与供自对弈使用的推理快照独立。后台 Arena 以相同开局换座，用成对五项 SPRT 对比挑战者与历史冠军。最新训练权重和正式擂主分别保存。
+5. **发布推理权重与评估**。每完成一局主训练对局发放 1 个优化步配额，训练权重与供自对弈使用的推理快照独立。后台 Arena 以相同开局换色，按固定样本的精确配对检验对比挑战者与历史冠军。最新训练权重和正式擂主分别保存。
 
 ### Killer 模型和算杀训练
 
@@ -64,7 +64,7 @@ flowchart TD
 2. **先取确定性证据**。根节点先尝试延续已存胜证，再运行默认约 100 ms 的战术证明。已证首着可直接走棋。未决局面交给 KillerNet 和原生 MCGS，默认每手 1,400 次模拟。新叶先处理终局和浅层战术，未证叶的战术特征送入网络。可选的 `--proof-guide-evals` 让 KillerNet 给 DFPN 提供先验排序。
 3. **产生策略与标签**。KillerNet 默认 8 层、宽度 256、8 个注意力头，沿用方向卷积和 Transformer 主干。输入为 21 张战术特征平面，包括双方威胁、备选着和合法格。未证位置保留全部合法空点，战术建议用于输入和排序。策略目标保留搜索访问分布，即使执行落子时用确定性选择。
 4. **区分证明与经验**。结果为胜、负、未定三个类别。C++ 算杀或图搜索证实的胜负写入认证标签。普通对局和静局截尾产生可修正的软结果分布，结合对局结果与当时的搜索估计。回放按 D4 规范身份合并，同一局面已有认证标签时保留认证结果。
-5. **独立配速与晋升**。Killer 每收到一批新局面或新认证证据才获得梯度更新配额。训练器使用策略与结果交叉熵，推理模型定期从训练模型同步。Killer 评估包含换座对局与独立盲测，对截尾配对计算保守边界，再结合盲测表现决定是否晋升。
+5. **独立配速与晋升**。Killer 每收到一批新局面或新认证证据才获得梯度更新配额。训练器使用策略与结果交叉熵，推理模型定期从训练模型同步。Killer 评估包含换座对局和 Rapfi 防守盲测，按成对对弈与真实成五结果决定是否晋升。
 
 ## 原生算杀器
 
@@ -99,8 +99,31 @@ flowchart TD
 
 - **GPU**。两个模型的 CUDA 训练默认使用固定批槽的 packed Inductor 前向和 AOTAutograd 反传。FlashAttention 2 Varlen 依据真实棋盘的 token 边界运行。双方在采样启动前预热，CUDA 推理对适合的批次复用 CUDA Graph。`--eager` 可关闭训练编译，`GOMOKU_CUDA_GRAPH=0` 可做普通推理对照。
 - **存档**。主模型和 Killer 都有各自的最新权重和冠军权重。默认保留最近五次正式晋升的历史冠军，可用 `--keep-champions` 配置。主回放按尺寸分配连续存储，定期快照由后台写入，退出时完成最终保存。
-- **外部对手和题库**。Rapfi 由 Gomocup 子进程适配器调用。安装对应平台的上游引擎，把配置和网络放在它的运行目录，再设置 `GOMOKU_RAPFI_EXE=/absolute/path/to/pbrain-rapfi`。也可以用 `GOMOKU_PUZZLE_DIR` 或 `GOMOKU_FREESTYLE_SGF_DIR` 配置题库。 [Rapfi 官方发布](https://github.com/dotb1ue/rapfi/releases)
 - **网页与原生接口**。网页可对弈、查看 WDL 和训练指标。`POST /api/analysis` 返回主变和边访问等分析信息。`cmake --preset core` 可构建无需 Python 的战术核心与 Gomocup 程序。ONNX CPU 导出是可选部署路径。 [复现、接口与 ONNX 用法](docs/RELEASING.md)
+
+## 训练评估与外部输入
+
+默认每 2,000 个主训练步冻结一次双模型快照。当前每局发放 1 步配额，通常相当于约 2,000 局主训练。两套评估的模型搜索默认都是每手 **1,200 次模拟**，评估轮次和对局没有额外的时间或手数截尾。对局以实际连五或满盘结束。运行中的评估可随训练取消。
+
+| 评估 | 开局与对手 | 统计方式 |
+| --- | --- | --- |
+| 主模型 Arena | 对历史冠军和 Rapfi 各用 20 个开局，每个开局换色打一对，共各 40 局。 | 冠军晋升使用固定样本的单侧精确配对检验，显著性水平为 0.05。日志也保留旧 SPRT 数值。Rapfi 对局用于记录成绩和推进课程。 |
+| Killer 换座 | 原始 151 个 15 路黑先局面。已有 Killer 冠军时，每题交换一次攻守，合计 302 局。 | 记录真实终局，按开局配对判断是否有证据晋升。 |
+| Killer 破题 | 候选和现有冠军依次进攻同一批 151 道题，由 Rapfi 执白防守。 | 攻方实际连五才算解出。报告两者的解题率和单侧 McNemar 检验。 |
+
+**Rapfi** 由外部 Gomocup 进程运行，用于主模型 Arena 的固定对手、Killer 盲测的防守方，以及启用相应课程模式时的训练对手。安装上游发布中匹配平台的版本，保留引擎附带的配置和网络。评估关闭 Rapfi 的随机探索，保留其每手 500 ms 的棋力配置。 [Rapfi 官方发布](https://github.com/dotb1ue/rapfi/releases) · [Gomocup 协议](https://plastovicka.github.io/protocl2en.htm)
+
+**原始 151 题** 由 Proof Cost Network 仓库中的 77 个 Gomoku 局面，以及从 Qiang Chen 的仓库固定提交中选出的 74 个局面组成。重建脚本检查输入来源与 D4 去重，加载时核对清单与每个 SGF 的 SHA-256。Killer 始终按这些题的原生 **15 路**运行，即使此时主模型 Arena 在其他课程尺寸。 [PCN77](https://github.com/tirongwu-5d/proof-cost-network/tree/master/problems/Gomoku) · [74 题来源的固定提交](https://github.com/fucusy/gomoku-first-move-always-win/tree/74ea47e6c2e584cce1f6014cda4141a8a70ffbbf)
+
+```bash
+export GOMOKU_RAPFI_EXE=/absolute/path/to/pbrain-rapfi
+python benchmarks/build_tactical_151.py \
+  --pcn /path/to/proof-cost-network/problems/Gomoku \
+  --additional-source /path/to/pinned-gomoku-first-move-always-win \
+  --output build/positions151
+```
+
+训练默认读取 `build/positions151`。也可用 `--killer-eval-suite` 或 `GOMOKU_KILLER_EVAL_SUITE` 指定重建好的目录。缺少清单时会记录跳过 Killer 评估。Rapfi 未安装时会跳过与它有关的赛轨。离线 151/500 局面基准另有单独命令，题库与 Rapfi 文件按各自上游获取。 [完整复现步骤](docs/RELEASING.md)
 
 ## 测试与复现
 

@@ -54,16 +54,15 @@ def value_targets(wdl, root_q, from_deep_search):
     return torch.where(q_valid[:, None], 0.75 * wdl + 0.25 * teacher, wdl)
 
 
-class EvaluationDeadline:
-    def __init__(self, stop, seconds):
-        self.stop = stop
-        self.deadline = time.monotonic() + seconds
+class ArenaCancellation:
+    """Observe training shutdown and cancellation of a superseded evaluation."""
 
-    def expired(self):
-        return time.monotonic() >= self.deadline
+    def __init__(self, training_stop, evaluation_stop):
+        self.training_stop = training_stop
+        self.evaluation_stop = evaluation_stop
 
     def is_set(self):
-        return self.stop.is_set() or self.expired()
+        return self.training_stop.is_set() or self.evaluation_stop.is_set()
 
 
 class GomokuTrainer:
@@ -77,21 +76,21 @@ class GomokuTrainer:
         weight_decay: float = 1e-4,
         compile_enabled: bool = True,
         optimizer_type: str = "adamw",
-        steps_per_game: int = 2,
+        steps_per_game: int = 1,
         device: Optional[torch.device] = None,
         fast_sims: int = 20,
         deep_sims: int = 1400,
-        eval_sims: int = 64,
+        eval_sims: int = 1200,
         full_search_prob: float = 0.10,
         warmup_samples: int = 1024,
         source_mode: str = "auto",
         eval_device: str = "cpu",
-        eval_max_seconds: float = 300,
-        eval_champ_games: int = 160,
-        eval_bot_games: int = 20,
+        eval_champ_games: int = 40,
+        eval_bot_games: int = 40,
         eval_board_size: Optional[int] = None,
-        killer_eval_puzzles: int = 32,
-        killer_eval_sims: int = 128,
+        killer_eval_puzzles: int = 151,
+        killer_eval_sims: Optional[int] = None,
+        killer_eval_suite: Optional[Path] = None,
         self_play_workers: Optional[int] = None,
         keep_champions: int = 5,
         local_stem: bool = False,
@@ -101,15 +100,15 @@ class GomokuTrainer:
         self.fast_sims = fast_sims
         self.deep_sims = deep_sims
         self.eval_sims = eval_sims
-        self.eval_max_seconds = eval_max_seconds
         self.eval_champ_games = eval_champ_games
         self.eval_bot_games = eval_bot_games
         if eval_board_size is not None and not 5 <= eval_board_size <= 25:
             raise ValueError("eval_board_size must be in [5, 25]")
         self.eval_board_size = eval_board_size
         self.killer_eval_puzzles = killer_eval_puzzles
-        self.killer_eval_sims = killer_eval_sims
-        self._arena_campaign = None
+        self.killer_eval_sims = eval_sims if killer_eval_sims is None else killer_eval_sims
+        self.killer_eval_suite = (Path(killer_eval_suite) if killer_eval_suite is not None else
+                                  project_path("GOMOKU_KILLER_EVAL_SUITE", "build/positions151"))
         self.keep_champions = keep_champions
         self.full_search_prob = full_search_prob
         self.warmup_samples = warmup_samples
@@ -919,8 +918,8 @@ class GomokuTrainer:
                             if arena_stats["bot_total"] >= 20:
                                 self.curriculum.check_progression(self.latest_arena_winrate, current_step=step,
                                                                   expected_stage=arena_stats["curriculum_stage"])
-                            print(f"Completed paired Arena for step {arena_step}: {arena_stats['sprt']}")
-                        if not arena_stats.get("cancelled") or arena_stats.get("deadline_reached"):
+                            print(f"Completed paired Arena for step {arena_step}: {arena_stats['champion_test']}")
+                        if not arena_stats.get("cancelled"):
                             save_json({"step": arena_step, "arena": arena_stats, "killer": killer_stats},
                                       self.save_dir / "arena_latest.json")
                     except Exception as error:
@@ -937,9 +936,7 @@ class GomokuTrainer:
                         self._evaluate_snapshot, step, eval_size,
                         self._cpu_weights(self.raw_model),
                         self._cpu_weights(self.killer_trainer.raw_model),
-                        final_evaluation_stop if is_final_assessment else evaluation_stop,
-                        eval_interval,
-                        is_final_assessment,
+                        ArenaCancellation(self.stop_event, final_evaluation_stop if is_final_assessment else evaluation_stop),
                         self.curriculum.stage,
                         self.killer_trainer.step_count,
                     )
@@ -958,8 +955,8 @@ class GomokuTrainer:
                             if arena_stats["bot_total"] >= 20:
                                 self.curriculum.check_progression(self.latest_arena_winrate, current_step=arena_step,
                                                                   expected_stage=arena_stats["curriculum_stage"])
-                            print(f"Completed final paired Arena for step {arena_step}: {arena_stats['sprt']}")
-                        if not arena_stats.get("cancelled") or arena_stats.get("deadline_reached"):
+                            print(f"Completed final paired Arena for step {arena_step}: {arena_stats['champion_test']}")
+                        if not arena_stats.get("cancelled"):
                             save_json({"step": arena_step, "arena": arena_stats, "killer": killer_stats},
                                       self.save_dir / "arena_latest.json")
                     except Exception as error:
@@ -1007,37 +1004,13 @@ class GomokuTrainer:
         return {key: tensor.detach().to("cpu", copy=True) for key, tensor in model.state_dict().items()}
 
     def _evaluate_snapshot(self, step, board_size, main_weights, killer_weights, stop_event,
-                           max_campaign_lag=None, force_fresh=False, curriculum_stage=None, killer_step=None):
+                           curriculum_stage=None, killer_step=None):
         if stop_event.is_set():
             return step, {"cancelled": True}, {}
         from model.killer_net import GomokuKillerNet
 
         started = time.monotonic()
-        deadline = EvaluationDeadline(stop_event, self.eval_max_seconds)
-        killer_available = bool(self.killer_trainer.puzzle_pool.get(board_size))
-        arena_deadline = EvaluationDeadline(stop_event, self.eval_max_seconds * 0.55) if killer_available else deadline
         best_path = self.save_dir / "best_model.pt"
-        try:
-            st = best_path.stat()
-            best_mtime = (st.st_ino, st.st_mtime_ns, st.st_size)
-        except FileNotFoundError:
-            best_mtime = None
-        campaign = self._arena_campaign
-        campaign_valid = (
-            not force_fresh and campaign is not None and campaign["size"] == board_size
-            and campaign.get("best_mtime") == best_mtime
-            and campaign.get("curriculum_stage") == curriculum_stage
-            and 0 <= step - campaign["step"]
-            and (max_campaign_lag is None or step - campaign["step"] <= max_campaign_lag)
-        )
-        if campaign_valid:
-            step = campaign["step"]
-            main_weights, killer_weights = campaign["weights"]
-            killer_step = campaign["killer_step"]
-            prior_pairs = campaign["pairs"]
-        else:
-            self._arena_campaign = None
-            prior_pairs = None
         raw = self.raw_model
         shape = dict(
             in_channels=raw.in_channels, hidden_size=raw.hidden_size, num_layers=raw.num_layers,
@@ -1063,36 +1036,24 @@ class GomokuTrainer:
                 pool.champion_model = incumbent.eval().requires_grad_(False)
             stats = pool.evaluate_arena(
                 board_size=board_size, sims=self.eval_sims, champ_games=self.eval_champ_games,
-                bot_games=bot_games if prior_pairs is None else 0, stop_event=arena_deadline,
-                prior_pairs=prior_pairs, opening_seed=step,
+                bot_games=bot_games, stop_event=stop_event, opening_seed=step,
             )
         finally:
             pool.close()
         stats["curriculum_stage"] = curriculum_stage
         stats["elapsed_seconds"] = time.monotonic() - started
-        stats["deadline_reached"] = arena_deadline.expired()
-        if stats.get("cancelled"):
-            return step, stats, {}
-        if prior_pairs is not None:
-            for field in ("winrate_vs_bot", "bot_wins", "bot_draws", "bot_losses", "bot_total", "bot_pentanomial"):
-                stats[field] = prior_pairs[field]
-            if stats["has_champion"] and stats["bot_total"] > 0:
-                stats["composite_winrate"] = 0.5 * (stats["winrate_vs_champ"] + stats["winrate_vs_bot"])
-        if (not force_fresh and stats["has_champion"] and stats["champ_total"] < self.eval_champ_games
-                and stats["sprt"]["decision"] == "inconclusive"):
-            self._arena_campaign = {
-                "size": board_size, "step": step, "weights": (main_weights, killer_weights),
-                "pairs": stats, "best_mtime": best_mtime, "curriculum_stage": curriculum_stage,
-                "killer_step": killer_step,
-            }
-        else:
-            self._arena_campaign = None
+        if stats.get("cancelled") or stop_event.is_set():
+            return step, {**stats, "cancelled": True}, {}
         if stats["is_champion_dethroned"] or not best_path.exists():
             promote_torch({"model_state_dict": main_weights, "step": step, "winrate": stats["winrate"]},
                           best_path, self.keep_champions)
 
-        if deadline.is_set():
-            return step, stats, {"cancelled": True, "deadline_reached": deadline.expired()}
+        if stop_event.is_set():
+            return step, stats, {"cancelled": True}
+        if not (self.killer_eval_suite / "manifest.jsonl").is_file():
+            message = f"151-position manifest missing in {self.killer_eval_suite}; see docs/RELEASING.md"
+            print(f"Killer evaluation skipped: {message}", flush=True)
+            return step, stats, {"total": 0, "skipped": message}
         killer_raw = self.killer_trainer.raw_model
         killer = GomokuKillerNet(
             in_channels=killer_raw.in_channels, hidden_size=killer_raw.hidden_size, num_layers=killer_raw.num_layers,
@@ -1101,11 +1062,10 @@ class GomokuTrainer:
         killer.eval().requires_grad_(False)
         tactical_started = time.monotonic()
         tactical = self.killer_trainer.evaluate_tactical_suite(
-            board_size=board_size, num_puzzles=self.killer_eval_puzzles, num_duels=32,
-            num_simulations=self.killer_eval_sims, snapshot=killer, snapshot_step=killer_step, stop_event=deadline,
+            num_puzzles=self.killer_eval_puzzles, suite_dir=self.killer_eval_suite,
+            num_simulations=self.killer_eval_sims, snapshot=killer, snapshot_step=killer_step, stop_event=stop_event,
         )
         tactical["elapsed_seconds"] = time.monotonic() - tactical_started
-        tactical["deadline_reached"] = deadline.expired()
         return step, stats, tactical
 
     def save_checkpoint(self, filename: str, step: int, winrate: float, round_total_steps: int = 1000, round_curr_step: int = 0, is_interrupted: bool = False, is_training_completed: bool = False):

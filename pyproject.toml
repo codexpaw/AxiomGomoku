@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=77.0.3"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gomoku-training"
+version = "0.1.1"
+description = "AxiomGomoku: dual-model reinforcement learning, Monte Carlo graph search, and tactical proof search"
+readme = "README.md"
+license = "MIT OR Apache-2.0"
+license-files = ["LICENSE-MIT", "LICENSE-APACHE", "THIRD_PARTY_NOTICES.md"]
+requires-python = ">=3.12"
+dependencies = ["torch>=2.5", "numpy", "fastapi", "uvicorn"]
+
+[project.optional-dependencies]
+test = ["pytest", "httpx"]
+onnx = ["onnx>=1.16", "onnxruntime>=1.18"]
+
+[project.scripts]
+gomoku-train = "run_train:main"
+gomoku-export-onnx = "model.export_onnx:main"
+
+[tool.setuptools]
+packages = ["engine", "mcgs", "model", "server", "training"]
+py-modules = ["run_train", "runtime_config"]

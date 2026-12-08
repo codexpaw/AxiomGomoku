@@ -1,0 +1,35 @@
+name: Gomoku verification
+on: [push, pull_request]
+jobs:
+  tactical:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cmake --preset asan && cmake --build --preset asan && ctest --preset asan
+  training:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - run: pip install -e '.[test]'
+      - run: python csrc/build.py
+      - run: python -m pytest tests -q
+      - name: Sanitize graph growth and restricted proofs
+        run: |
+          cmake -S . -B build/asan-python -DCMAKE_BUILD_TYPE=Debug -DGOMOKU_SANITIZE=ON -DPython_EXECUTABLE="$(command -v python)"
+          cmake --build build/asan-python --parallel 2
+          ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1 \
+          LD_PRELOAD="$(g++ -print-file-name=libasan.so):$(g++ -print-file-name=libstdc++.so)" \
+          PYTHONPATH=build/asan-python:. python - <<'PY'
+          import sys
+          import torch
+          import genius_tss_ext
+          import mcgs_fast_ext
+          import pytest
+          sys.modules["engine.genius_tss_ext"] = genius_tss_ext
+          sys.modules["engine.mcgs_fast_ext"] = mcgs_fast_ext
+          raise SystemExit(pytest.main(["-q", "tests/test_production.py", "-k", "gumbel_survives_growth or tactical_subset"]))
+          PY

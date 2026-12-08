@@ -1,0 +1,21 @@
+__pycache__/
+.pytest_cache/
+*.py[cod]
+*.egg-info/
+/build/
+/AxiomGomoku-src.zip
+/bin/
+/checkpoints/
+/engine/*.so
+/engine/*.pyd
+/legacy_archive/
+/RAPFI25/
+/data/real_puzzles/
+/Transformer实验室/
+/好好弄/
+/deepseek/
+/.workbuddy/
+/五子棋_训练*.txt
+/五子棋_训练*.zip
+/五子棋_训练*/
+/新建 文本文档*.txt

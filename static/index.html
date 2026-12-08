@@ -1,0 +1,194 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>KataGo-Style 五子棋 AI 竞技与对弈平台</title>
+    <link rel="stylesheet" href="/static/style.css?v=2.4.0">
+    <!-- Chart.js for Training Dashboard -->
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+</head>
+<body>
+    <div class="app-container">
+        <!-- Header -->
+        <header class="header">
+            <div class="logo">
+                <span class="logo-icon">♟️</span>
+                <h1>KataGo-Style 五子棋 AI 平台</h1>
+                <span class="badge">Transformer + MCTS</span>
+            </div>
+            <div class="header-controls">
+                <button id="btn-tab-game" class="nav-btn active">🎮 人机对弈</button>
+                <button id="btn-tab-dashboard" class="nav-btn">📊 训练监控看板</button>
+            </div>
+        </header>
+
+        <!-- Main Content Area -->
+        <main class="main-content">
+            <!-- TAB 1: GAME PLAY -->
+            <section id="view-game" class="view-section active">
+                <div class="game-layout">
+                    <!-- Left: Control & Info Panel -->
+                    <div class="sidebar">
+                        <div class="card">
+                            <h3>⚙️ 游戏设置</h3>
+                            <div class="control-group">
+                                <label>棋盘尺寸:</label>
+                                <div class="btn-group">
+                                    <button id="btn-size-9" class="opt-btn">9 × 9</button>
+                                    <button id="btn-size-15" class="opt-btn active">15 × 15</button>
+                                    <button id="btn-size-19" class="opt-btn">19 × 19</button>
+                                </div>
+                            </div>
+                            <div class="control-group">
+                                <label>执子选择:</label>
+                                <div class="btn-group">
+                                    <button id="btn-color-black" class="opt-btn active">执黑 (先手)</button>
+                                    <button id="btn-color-white" class="opt-btn">执白 (后手)</button>
+                                </div>
+                            </div>
+                            <div class="control-group">
+                                <label>对手选择:</label>
+                                <div class="btn-group">
+                                    <button id="btn-ai-heuristic" class="opt-btn">🏆 RAPFI25 引擎 (0.5s)</button>
+                                    <button id="btn-ai-mcts" class="opt-btn active">🧠 神经网络 (MCGS 图搜索)</button>
+                                </div>
+                            </div>
+                            <button id="btn-new-game" class="action-btn primary">🔄 重新开始新局</button>
+                        </div>
+
+                        <!-- Winrate WDL Gauge -->
+                        <div class="card">
+                            <h3>📊 当前局面胜和负评估</h3>
+                            <div class="winrate-container">
+                                <div class="winrate-bar">
+                                    <div id="winrate-black" class="winrate-fill black" style="width: 50%;">50%</div>
+                                    <div id="winrate-draw" class="winrate-fill draw" style="width: 0%; display: none;"></div>
+                                    <div id="winrate-white" class="winrate-fill white" style="width: 50%;">50%</div>
+                                </div>
+                                <div class="winrate-labels">
+                                    <span id="winrate-black-label">⚫ 黑胜 50.00%</span>
+                                    <span id="winrate-draw-label">⚖️ 和棋 0.00%</span>
+                                    <span id="winrate-white-label">⚪ 白胜 50.00%</span>
+                                </div>
+                                <div id="search-evaluation-label" class="winrate-labels" hidden></div>
+                            </div>
+                        </div>
+
+                        <!-- Overlay Visual Toggles -->
+                        <div class="card">
+                            <h3>👁️ AI 深度感知与可视化开关</h3>
+                            <label class="switch-label">
+                                <input type="checkbox" id="toggle-heatmap" checked>
+                                <span>🔥 候选走法热力图 (Policy Prior)</span>
+                            </label>
+                            <label class="switch-label">
+                                <input type="checkbox" id="toggle-ownership" checked>
+                                <span>🗺️ 多时序盘面与领地预瞻 (Future Ownership)</span>
+                            </label>
+                            <div class="horizon-selector-row" id="horizon-selector-row">
+                                <label class="sub-label">⏱️ 预瞻视界:</label>
+                                <div class="btn-group mini-btn-group">
+                                    <button id="btn-horizon-0" class="mini-opt-btn" title="双方各走1手后的攻防盘面">+2 步</button>
+                                    <button id="btn-horizon-1" class="mini-opt-btn" title="双方各走2手后的战术盘面">+4 步</button>
+                                    <button id="btn-horizon-2" class="mini-opt-btn" title="4轮推进后的中局势能">+8 步</button>
+                                    <button id="btn-horizon-3" class="mini-opt-btn active" title="终局全盘领地归属">终局</button>
+                                </div>
+                            </div>
+                            <label class="switch-label">
+                                <input type="checkbox" id="toggle-next-loc" checked>
+                                <span>🎯 下一步战术焦点定位 (Next Shape Loc)</span>
+                            </label>
+                        </div>
+
+                        <!-- 2.5 Deep MCGS Graph Analysis Card -->
+                        <div class="card analysis-card">
+                            <h3>🔬 MCGS 全图深度分析 (WDL / PV / 绝杀)</h3>
+                            <button id="btn-deep-analyze" class="action-btn secondary">🔬 启动 800 模拟全图分析</button>
+                            <div id="analysis-result-box" class="analysis-result-box" style="display: none;">
+                                <div id="analysis-status" class="analysis-status">状态: -</div>
+                                <div id="analysis-pv-info" class="analysis-pv-info">主变 PV: -</div>
+                                <div id="analysis-top-moves" class="analysis-top-moves"></div>
+                            </div>
+                        </div>
+
+                        <!-- 3. Killer AI Tactical Test Card -->
+                        <div class="card killer-card" style="border-left: 4px solid #f43f5e;">
+                            <h3>🗡️ 专精算杀 AI 战术推演 (Killer AI)</h3>
+                            <button id="btn-killer-solve" class="action-btn" style="background: linear-gradient(135deg, #e11d48, #be123c); color: #fff; width: 100%; margin-bottom: 10px; font-weight: bold; cursor: pointer; border: none; padding: 10px; border-radius: 6px;">🗡️ 启动 1400 模拟子空间算杀</button>
+                            <div id="killer-result-box" style="display: none; background: rgba(0,0,0,0.2); padding: 10px; border-radius: 6px;">
+                                <div style="display: flex; justify-content: space-between; gap: 4px; font-size: 12px;">
+                                    <span id="k-p-win" style="background: #10b981; color: #fff; padding: 3px 6px; border-radius: 4px;">必胜: 0%</span>
+                                    <span id="k-p-loss" style="background: #ef4444; color: #fff; padding: 3px 6px; border-radius: 4px;">必败: 0%</span>
+                                    <span id="k-p-none" style="background: #64748b; color: #fff; padding: 3px 6px; border-radius: 4px;">无解: 0%</span>
+                                </div>
+                                <div id="killer-best-info" style="margin-top: 8px; font-size: 13px; font-weight: bold; color: #f43f5e;">
+                                    推荐杀法点: -
+                                </div>
+                                <div id="killer-timing-info" style="font-size: 11px; color: #94a3b8; margin-top: 4px;">
+                                    搜索耗时: - ms (1400 模拟)
+                                </div>
+                            </div>
+                        </div>
+
+                        <!-- Status Alert -->
+                        <div id="game-status-banner" class="status-banner">
+                            准备就绪，请黑方落子
+                        </div>
+                    </div>
+
+                    <!-- Center: Gomoku Canvas Board -->
+                    <div class="board-wrapper">
+                        <div class="board-container">
+                            <canvas id="gomoku-canvas"></canvas>
+                        </div>
+                    </div>
+                </div>
+            </section>
+
+            <!-- TAB 2: TRAINING DASHBOARD -->
+            <section id="view-dashboard" class="view-section">
+                <div class="dashboard-grid">
+                    <!-- Card 1: Policy Loss -->
+                    <div class="chart-card">
+                        <h3>🎯 主模型策略损失 (Policy Loss - 交叉熵)</h3>
+                        <canvas id="chart-policy-loss"></canvas>
+                    </div>
+
+                    <!-- Card 2: Value & Ownership Loss -->
+                    <div class="chart-card">
+                        <h3>⚖️ WDL 胜和负交叉熵与领地 BCE 损失 (独立微观坐标)</h3>
+                        <canvas id="chart-value-own-loss"></canvas>
+                    </div>
+
+                    <!-- Card 3: Next Shape Loc Auxiliary Loss -->
+                    <div class="chart-card">
+                        <h3>🎯 下一步战术焦点定位损失 (Next Shape Loc Loss - BCE)</h3>
+                        <canvas id="chart-aux-losses"></canvas>
+                    </div>
+
+                    <!-- Card 4: Arena Winrate -->
+                    <div class="chart-card">
+                        <h3>🏆 竞技场胜率与课程进阶 (Arena Winrate & Curriculum)</h3>
+                        <canvas id="chart-winrate"></canvas>
+                    </div>
+
+                    <!-- Card 5: Killer AI Loss -->
+                    <div class="chart-card">
+                        <h3>🗡️ 专精算杀网络损失 (Killer AI Total Loss 独立坐标)</h3>
+                        <canvas id="chart-killer-loss"></canvas>
+                    </div>
+
+                    <!-- Card 6: Killer Accuracy -->
+                    <div class="chart-card">
+                        <h3>🎯 算杀分类准确率与杀法命中率 (Killer Accuracy %)</h3>
+                        <canvas id="chart-killer-acc"></canvas>
+                    </div>
+                </div>
+            </section>
+        </main>
+    </div>
+
+    <script src="/static/game.js?v=2.4.0"></script>
+</body>
+</html>

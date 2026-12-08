@@ -1,0 +1,33 @@
+{
+  "version": 3,
+  "configurePresets": [
+    {
+      "name": "training",
+      "generator": "Unix Makefiles",
+      "binaryDir": "${sourceDir}/build/native",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" }
+    },
+    {
+      "name": "core",
+      "inherits": "training",
+      "binaryDir": "${sourceDir}/build/native-core",
+      "cacheVariables": { "GOMOKU_BUILD_PYTHON": "OFF" }
+    },
+    {
+      "name": "asan",
+      "inherits": "core",
+      "binaryDir": "${sourceDir}/build/native-sanitized",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "RelWithDebInfo", "GOMOKU_SANITIZE": "ON" }
+    }
+  ],
+  "buildPresets": [
+    { "name": "training", "configurePreset": "training", "jobs": 2 },
+    { "name": "core", "configurePreset": "core", "jobs": 2 },
+    { "name": "asan", "configurePreset": "asan", "jobs": 2 }
+  ],
+  "testPresets": [
+    { "name": "training", "configurePreset": "training", "output": { "outputOnFailure": true } },
+    { "name": "core", "configurePreset": "core", "output": { "outputOnFailure": true } },
+    { "name": "asan", "configurePreset": "asan", "output": { "outputOnFailure": true } }
+  ]
+}

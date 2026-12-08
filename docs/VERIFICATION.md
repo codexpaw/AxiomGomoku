@@ -2,7 +2,7 @@
 
 ## AxiomGomoku 源码发布验收
 
-从独立源码副本在 Linux/WSL 构建。Release 与 ASan/UBSan 各通过 14 项 CTest。Python CPU 通过 241 项测试，另有 34 项按设备或依赖条件跳过。实际运行训练入口完成了主模型一步更新、Killer 样本采集和最终保存。ONNX 导出用这次训练保存的完整主模型验证了 9 路 FP32 和动态 INT8，均通过 ONNX Runtime CPU 对策略、WDL、合法点掩码与可变批大小的核对。
+从独立源码副本在 Linux/WSL 构建。Release 与 ASan/UBSan 各通过 14 项 CTest。Python CPU 通过 241 项测试，另有 34 项按设备或依赖条件跳过。实际运行训练入口完成了主模型一步更新、Killer 样本采集和最终保存。ONNX 导出用这次训练保存的完整主模型验证了 9 路 FP32 和动态 INT8，均通过 ONNX Runtime CPU 对策略、WDL、合法点掩码与可变批大小的核对。 使用对应的原生 ONNX Runtime 构建加载两种模型，均通过 Gomocup 启动与合法落子检查。
 
 对原 151 个局面分别执行主 PUCT、主 Gumbel 和 Killer 原生图搜索，总计 453 项结构检查，零错误。两条深搜路径的预算为 1,400 次，Gumbel 为 20 次，使用固定评估器检查图搜索本身。该测试报告结构不变量和已证战术的行为，模型棋力由对弈另行测量。
 

@@ -113,7 +113,7 @@ flowchart TD
 
 **Rapfi** 由外部 Gomocup 进程运行，用于主模型 Arena 的固定对手、Killer 盲测的防守方，以及启用相应课程模式时的训练对手。安装上游发布中匹配平台的版本，保留引擎附带的配置和网络。评估关闭 Rapfi 的随机探索，保留其每手 500 ms 的棋力配置。 [Rapfi 官方发布](https://github.com/dotb1ue/rapfi/releases) · [Gomocup 协议](https://plastovicka.github.io/protocl2en.htm)
 
-**原始 151 题** 由 Proof Cost Network 仓库中的 77 个 Gomoku 局面，以及从 Qiang Chen 的仓库固定提交中选出的 74 个局面组成。重建脚本检查输入来源与 D4 去重，加载时核对清单与每个 SGF 的 SHA-256。Killer 始终按这些题的原生 **15 路**运行，即使此时主模型 Arena 在其他课程尺寸。 [PCN77](https://github.com/tirongwu-5d/proof-cost-network/tree/master/problems/Gomoku) · [74 题来源的固定提交](https://github.com/fucusy/gomoku-first-move-always-win/tree/74ea47e6c2e584cce1f6014cda4141a8a70ffbbf)
+**原始 151 题** 由 Proof Cost Network 仓库中的 77 个 Gomoku 局面，以及从 Qiang Chen 的仓库固定提交中选出的 74 个局面组成。重建脚本检查输入来源与 D4 去重，加载时核对清单与每个 SGF 的 SHA-256。Killer 始终按这些题的原生 **15 路**运行，即使此时主模型 Arena 在其他课程尺寸。 [PCN77](https://github.com/tirongwu-5d/proof-cost-network/tree/1bcbcc88e2dc40663ea5c55213d421754b881a46/problems/Gomoku) · [74 题来源的固定提交](https://github.com/fucusy/gomoku-first-move-always-win/tree/74ea47e6c2e584cce1f6014cda4141a8a70ffbbf)
 
 ```bash
 export GOMOKU_RAPFI_EXE=/absolute/path/to/pbrain-rapfi

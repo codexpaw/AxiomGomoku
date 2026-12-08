@@ -26,7 +26,7 @@ Rapfi 采用 GPL-3.0。这里随源码发布项目的适配器和上游下载链
 
 ## 151 局面测试
 
-1. 从 [Proof Cost Network](https://github.com/tirongwu-5d/proof-cost-network) 取得 `problems/Gomoku` 的 `1.sgf` 至 `77.sgf`。
+1. 从 [Proof Cost Network](https://github.com/tirongwu-5d/proof-cost-network/tree/1bcbcc88e2dc40663ea5c55213d421754b881a46/problems/Gomoku) 取得 `problems/Gomoku` 的 `1.sgf` 至 `77.sgf`。
 2. 从 [新增局面来源](https://github.com/fucusy/gomoku-first-move-always-win) 取得提交 `74ea47e6c2e584cce1f6014cda4141a8a70ffbbf` 的 `board2action_from_dir.txt` 与 `manually_added_step_str2move.txt`。两文件放在同一目录，保留上游许可。构建器会核对输入文件的精确哈希。
 3. 运行以下命令。复测使用新的输出目录。
 

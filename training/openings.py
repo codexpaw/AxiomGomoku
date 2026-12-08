@@ -10,7 +10,7 @@ from engine.gomoku_cpp import SearchCancelled
 
 
 BALANCED_OPENINGS = 49
-BALANCED_PROOF_PLIES = 7
+BALANCED_PROBE_MS = 300.0
 _DIRECTIONS = ((0, 1), (1, 0), (1, 1), (1, -1))
 _SHELLS = tuple(
     tuple((dr, dc) for dr in range(-distance, distance + 1)
@@ -92,14 +92,12 @@ def _balanced_shape(grid):
             and max(black_twos, white_twos) <= 4 and abs(black_twos - white_twos) <= 1)
 
 
-def _no_short_win(grid, solver):
-    for color in (GomokuBoard.BLACK, GomokuBoard.WHITE):
-        solver.set_board(grid, color)
-        result = solver.solve_bounded(color, BALANCED_PROOF_PLIES, 40.0)
-        if (result.status != genius_tss_ext.TSSStatus.TSS_NONE
-                or solver.telemetry.exhaustive_plies < BALANCED_PROOF_PLIES):
-            return False
-    return True
+def _undecided(board, solver):
+    """Reject positions with a certified outcome for the actual side to move."""
+    side = board.current_player
+    solver.set_board(board.board.astype(np.int32), side)
+    result = solver.solve(side, BALANCED_PROBE_MS)
+    return result.status not in (genius_tss_ext.TSSStatus.TSS_WIN, genius_tss_ext.TSSStatus.TSS_LOSS)
 
 
 def make_balanced_openings(size, rng, *, exclude=(), count=BALANCED_OPENINGS, stop_event=None):
@@ -119,10 +117,13 @@ def make_balanced_openings(size, rng, *, exclude=(), count=BALANCED_OPENINGS, st
             if board is None:
                 continue
             key = dihedral_key(board.board)
-            if key not in occupied and _no_short_win(board.board.astype(np.int32), solver):
-                boards.append(board)
-                occupied.add(key)
-                break
+            if key in occupied or not _undecided(board, solver):
+                continue
+            if stop_event is not None and stop_event.is_set():
+                raise SearchCancelled("Balanced opening generation cancelled")
+            boards.append(board)
+            occupied.add(key)
+            break
         else:
             raise RuntimeError(f"Could not generate balanced {length}-ply opening {len(boards) + 1}/{count}")
     return boards

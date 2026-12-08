@@ -167,6 +167,8 @@ def test_killer_full_suite_and_both_tracks_run_past_old_ply_caps(monkeypatch, tm
         assert path == tmp_path
         return [SimpleNamespace(board=[0] * 225) for _ in range(151)]
     monkeypatch.setattr(module, "load_positions", load)
+    import training.openings as openings
+    monkeypatch.setattr(openings, "_undecided", lambda board, solver: True)
     generate_openings = module.make_balanced_openings
 
     def generate_fake_games(*args, **kwargs):
@@ -200,12 +202,15 @@ def test_killer_full_suite_and_both_tracks_run_past_old_ply_caps(monkeypatch, tm
     assert inspect.signature(GomokuTrainer).parameters["steps_per_game"].default == 1
 
 
-def test_generated_openings_are_replayable_quiet_and_d8_unique():
+def test_generated_openings_are_replayable_quiet_and_d8_unique(monkeypatch):
     import random
 
     from engine import genius_tss_ext
     from engine.gomoku_board import GomokuBoard
-    from training.openings import BALANCED_PROOF_PLIES, dihedral_key, make_balanced_openings, opening_threat_counts
+    from training import openings
+    from training.openings import dihedral_key, make_balanced_openings, opening_threat_counts
+
+    monkeypatch.setattr(openings, "_undecided", lambda board, solver: True)
 
     seed = 613049
     first_batch = make_balanced_openings(15, random.Random(seed))
@@ -232,6 +237,30 @@ def test_generated_openings_are_replayable_quiet_and_d8_unique():
         assert black[1] == white[1] == 0 and abs(black[0] - white[0]) <= 1
         for side in (1, -1):
             solver.set_board(board.board.astype(np.int32), side)
-            result = solver.solve_bounded(side, BALANCED_PROOF_PLIES, 100.0)
-            assert result.status == genius_tss_ext.TSSStatus.TSS_NONE
-            assert solver.telemetry.exhaustive_plies >= BALANCED_PROOF_PLIES
+            threats = solver.get_parallel_candidates(side, False)
+            assert not threats["is_immediate_win"] and not threats["is_immediate_loss"]
+            assert not threats["step3_rush_fours"] and not threats["step5_my_multi_threes"]
+
+
+@pytest.mark.parametrize(
+    ("status", "retained"),
+    [("TSS_WIN", False), ("TSS_LOSS", False), ("TSS_NONE", True),
+     ("TSS_TIMEOUT", True), ("TSS_NONE_TIMEOUT", True)],
+)
+def test_balanced_opening_probe_uses_actual_turn_and_keeps_unproved_positions(status, retained):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from engine import genius_tss_ext
+    from engine.gomoku_board import GomokuBoard
+    from training.openings import _undecided
+
+    board = GomokuBoard(15)
+    board.step(7, 7)
+    solver = Mock()
+    solver.solve.return_value = SimpleNamespace(status=getattr(genius_tss_ext.TSSStatus, status))
+    assert _undecided(board, solver) == retained
+    grid, side = solver.set_board.call_args.args
+    assert np.array_equal(grid, board.board)
+    assert side == board.current_player == -1
+    solver.solve.assert_called_once_with(-1, 300.0)

@@ -41,7 +41,7 @@ python benchmarks/match_151.py build/positions151 \
     --seat black --output build/rapfi-first-run
 ```
 
-训练内的 Killer 后台评估默认读取 `build/positions151`，也可通过 `--killer-eval-suite` 配置。它用同一份清单进行 151 题的换座对局和 Rapfi 防守盲测。以下协议用于离线算杀引擎对局基准。
+训练内的 Killer 后台评估默认读取 `build/positions151`，也可通过 `--killer-eval-suite` 配置。它用同一份清单进行 151 题的换座对局和 Rapfi 防守盲测。 每轮程序另外生成 49 个通过 D8 去重的平衡开局，加入换座对弈。生成开局和随机种子记录在评估结果里。以下协议用于离线算杀引擎对局基准。
 
 对弈协议沿用 DOTS 校准，候选执黑、双方单搜索分片或线程，Rapfi 的协议 `timeout_turn` 比候选高 30 ms。每档从同一批 151 个黑先局面打到成五或满盘，日志保留每手和胜证状态。用于复制实际时间时，应固定引擎二进制、线程数、CPU 和并行任务数。该局面集按战术选择构成，黑方得分适合对照这个测试协议。
 

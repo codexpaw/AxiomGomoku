@@ -25,6 +25,7 @@ from model.feature_encoder import GomokuFeatureEncoder
 from model.gomoku_transformer import KataGoGomokuNet
 from mcgs.pure_mcgs import PureMCGS as BatchedMCGS
 from training.arena_stats import paired_randomization, paired_sprt
+from training.openings import opening_threat_counts
 
 
 class OpponentPool:
@@ -533,32 +534,6 @@ class OpponentPool:
                     fr, fc = random.choice(empty_cells)
                     board.step(fr, fc)
 
-    @staticmethod
-    def _opening_threat_counts(grid: np.ndarray, player: int) -> Tuple[int, int]:
-        N = len(grid)
-        opp = -player
-        open_twos = 0
-        threats = 0
-        for dr, dc in ((0, 1), (1, 0), (1, 1), (1, -1)):
-            for r in range(N):
-                for c in range(N):
-                    er, ec = r + 5 * dr, c + 5 * dc
-                    if not (0 <= er < N and 0 <= ec < N):
-                        continue
-                    w = [grid[r + k * dr, c + k * dc] for k in range(6)]
-                    if opp in w:
-                        continue
-                    inner = sum(1 for v in w[1:5] if v == player)
-                    total = inner + (w[0] == player) + (w[5] == player)
-                    if w[0] == 0 and w[5] == 0:
-                        if inner >= 3:
-                            threats += 1
-                        elif inner == 2:
-                            open_twos += 1
-                    elif total >= 4:
-                        threats += 1
-        return open_twos, threats
-
     def _make_arena_opening(self, size, rng, stop_event=None):
         center = size // 2
         points = [(r, c) for r in range(max(0, center - 2), min(size, center + 3))
@@ -574,8 +549,8 @@ class OpponentPool:
                 board.step(*move)
             if board.is_game_over:
                 continue
-            bt, bth = self._opening_threat_counts(board.board, GomokuBoard.BLACK)
-            wt, wth = self._opening_threat_counts(board.board, GomokuBoard.WHITE)
+            bt, bth = opening_threat_counts(board.board, GomokuBoard.BLACK)
+            wt, wth = opening_threat_counts(board.board, GomokuBoard.WHITE)
             if bth or wth or bt >= 2 or wt >= 2 or bt > wt + 1:
                 continue
             for color in (GomokuBoard.BLACK, GomokuBoard.WHITE):

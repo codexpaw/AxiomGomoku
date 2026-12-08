@@ -36,6 +36,7 @@ from training.persistence import load_checkpoint_data, model_sync_pairs, promote
 from training.packed_forward import make_packed_training_forward
 from training.precision_guard import skip_nonfinite_update
 from training.learning_rate import CreditRoundSchedule
+from training.openings import make_balanced_openings
 
 
 def _mcnemar_one_sided_p(wins_a: int, wins_b: int) -> float:
@@ -472,22 +473,29 @@ class KillerTrainer:
         # =========================================================================
         # Track 1: Symmetrical Double-Handed Arena Duel (攻守互换对弈)
         # =========================================================================
-        cand_duel_wins = champ_duel_wins = duel_draws = total_duels = 0
-        duel_pentanomial = [0, 0, 0, 0, 0]
-        duel_subset = random.Random(board_size + 1000).sample(
+        tactical_duels = random.Random(board_size + 1000).sample(
             puzzles, min(num_duels, len(puzzles)),
         ) if champ_mcgs is not None else []
+        balanced_openings = []
+        balanced_seed = None
+        duel_strata = {"tactical": [0] * 5, "balanced": [0] * 5}
+        cand_duel_wins = champ_duel_wins = duel_draws = 0
 
         def stopped():
             return stop_event is not None and stop_event.is_set()
 
         cancel_arg = {"stop_event": stop_event} if stop_event is not None else {}
 
-        def play_duel(grid, attacker, candidate_color):
-            board = GomokuBoard(size=board_size)
-            board.board = grid.copy()
-            board.current_player = attacker
-            board.compute_zobrist_hash()
+        def tactical_boards():
+            for grid, attacker in tactical_duels:
+                board = GomokuBoard(size=board_size)
+                board.board = grid.copy()
+                board.current_player = attacker
+                board.compute_zobrist_hash()
+                yield board
+
+        def play_duel(opening, candidate_color):
+            board = opening.copy()
             cand_mcgs.clear_transposition_table()
             champ_mcgs.clear_transposition_table()
             while not board.is_game_over:
@@ -501,20 +509,32 @@ class KillerTrainer:
             return 1 if board.winner == 0 else (2 if board.winner == candidate_color else 0)
 
         try:
+            # The additional slots measure head-to-head play. The fixed puzzles
+            # remain the only positions in the Rapfi blind-solving track.
+            if champ_mcgs is not None and suite_dir is not None:
+                balanced_seed = random.SystemRandom().getrandbits(64)
+                balanced_openings = make_balanced_openings(
+                    board_size, random.Random(balanced_seed),
+                    exclude=(grid for grid, _ in puzzles), stop_event=stop_event,
+                )
+                print(f"Killer Arena: {len(tactical_duels)} tactical and {len(balanced_openings)} balanced "
+                      f"opening pairs (balanced seed {balanced_seed})", flush=True)
             with torch.no_grad():
-                for grid, attacker in duel_subset:
-                    a = play_duel(grid, attacker, attacker)
-                    b = play_duel(grid, attacker, -attacker)
-                    duel_pentanomial[a + b] += 1
-                    cand_duel_wins += (a == 2) + (b == 2)
-                    champ_duel_wins += (a == 0) + (b == 0)
-                    duel_draws += (a == 1) + (b == 1)
-                    total_duels += 2
+                for label, openings in (("tactical", tactical_boards()), ("balanced", balanced_openings)):
+                    for opening in openings:
+                        a = play_duel(opening, opening.current_player)
+                        b = play_duel(opening, -opening.current_player)
+                        duel_strata[label][a + b] += 1
+                        cand_duel_wins += (a == 2) + (b == 2)
+                        champ_duel_wins += (a == 0) + (b == 0)
+                        duel_draws += (a == 1) + (b == 1)
         except SearchCancelled:
             return {"cancelled": True, "is_promoted": False}
         except (OSError, ValueError, RuntimeError) as error:
             return {"error": str(error), "is_promoted": False}
 
+        duel_pentanomial = [a + b for a, b in zip(duel_strata["tactical"], duel_strata["balanced"])]
+        total_duels = 2 * sum(duel_pentanomial)
         duel_sprt = _duel_sensitivity(duel_pentanomial, 0)
         s_duel = (cand_duel_wins + 0.5 * duel_draws) / total_duels if total_duels else 0.5
         s_champ_duel = (champ_duel_wins + 0.5 * duel_draws) / total_duels if total_duels else 0.5
@@ -645,6 +665,12 @@ class KillerTrainer:
             "cand_composite": cand_composite,
             "champ_composite": champ_composite,
             "duel_pentanomial": duel_pentanomial,
+            "duel_strata": duel_strata,
+            "balanced_opening_seed": str(balanced_seed) if balanced_seed is not None else None,
+            "balanced_openings": [
+                {"moves": opening.move_history, "to_move": int(opening.current_player)}
+                for opening in balanced_openings
+            ],
             "duel_sprt": duel_sprt,
             "cand_only": cand_only,
             "champ_only": champ_only,

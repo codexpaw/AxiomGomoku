@@ -104,6 +104,7 @@ def test_complete_main_arena_plays_two_forty_game_matches(arena, monkeypatch):
 
 
 def test_killer_full_suite_and_both_tracks_run_past_old_ply_caps(monkeypatch, tmp_path):
+    import json
     from types import SimpleNamespace
 
     import torch
@@ -122,6 +123,14 @@ def test_killer_full_suite_and_both_tracks_run_past_old_ply_caps(monkeypatch, tm
             super().__init__()
             assert size == 15
             self.winner = None
+            self.move_history = []
+
+        def copy(self):
+            board = LongGame(15)
+            board.board = self.board.copy()
+            board.move_history = self.move_history.copy()
+            board.current_player = self.current_player
+            return board
 
         def compute_zobrist_hash(self):
             pass
@@ -158,12 +167,28 @@ def test_killer_full_suite_and_both_tracks_run_past_old_ply_caps(monkeypatch, tm
         assert path == tmp_path
         return [SimpleNamespace(board=[0] * 225) for _ in range(151)]
     monkeypatch.setattr(module, "load_positions", load)
+    generate_openings = module.make_balanced_openings
 
+    def generate_fake_games(*args, **kwargs):
+        boards = []
+        for opening in generate_openings(*args, **kwargs):
+            board = LongGame(opening.size)
+            board.board = opening.board
+            board.current_player = opening.current_player
+            board.move_history = opening.move_history
+            boards.append(board)
+        return boards
+
+    monkeypatch.setattr(module, "make_balanced_openings", generate_fake_games)
     trainer = module.KillerTrainer.__new__(module.KillerTrainer)
     trainer.save_dir = tmp_path
     result = trainer.evaluate_tactical_suite(board_size=9, suite_dir=tmp_path, snapshot=model)
     assert result["board_size"] == 15
-    assert result["duel_games"] == 302
+    assert result["duel_games"] == 400
+    assert sum(result["duel_strata"]["tactical"]) == 151
+    assert sum(result["duel_strata"]["balanced"]) == len(result["balanced_openings"]) == 49
+    assert result["balanced_opening_seed"].isdigit()
+    assert len(json.loads(json.dumps(result))["balanced_openings"]) == 49
     assert result["blind_puzzles"] == result["cand_solved"] == result["champ_solved"] == 151
 
     stop = ArenaCancellation(threading.Event(), threading.Event())
@@ -173,3 +198,40 @@ def test_killer_full_suite_and_both_tracks_run_past_old_ply_caps(monkeypatch, tm
 
     import inspect
     assert inspect.signature(GomokuTrainer).parameters["steps_per_game"].default == 1
+
+
+def test_generated_openings_are_replayable_quiet_and_d8_unique():
+    import random
+
+    from engine import genius_tss_ext
+    from engine.gomoku_board import GomokuBoard
+    from training.openings import BALANCED_PROOF_PLIES, dihedral_key, make_balanced_openings, opening_threat_counts
+
+    seed = 613049
+    first_batch = make_balanced_openings(15, random.Random(seed))
+    excluded = np.rot90(first_batch[0].board)
+    batch = make_balanced_openings(15, random.Random(seed), exclude=[excluded])
+    assert len(batch) == 49
+    assert sum(board.current_player == 1 for board in batch) == 25
+    assert {len(board.move_history) for board in batch} == {6, 7, 8, 9, 10}
+    solver = genius_tss_ext.GeniusPastimeSolver(15)
+    seen = {dihedral_key(excluded)}
+    for board in batch:
+        key = dihedral_key(board.board)
+        assert key not in seen
+        seen.add(key)
+        replay = GomokuBoard(15)
+        for point in board.move_history:
+            assert replay.is_legal_move(*point)
+            replay.step(*point)
+            assert not replay.is_game_over
+        assert np.array_equal(board.board, replay.board)
+        assert board.current_player == replay.current_player
+        assert board.zobrist_hash == replay.compute_zobrist_hash()
+        black, white = (opening_threat_counts(board.board, side) for side in (1, -1))
+        assert black[1] == white[1] == 0 and abs(black[0] - white[0]) <= 1
+        for side in (1, -1):
+            solver.set_board(board.board.astype(np.int32), side)
+            result = solver.solve_bounded(side, BALANCED_PROOF_PLIES, 100.0)
+            assert result.status == genius_tss_ext.TSSStatus.TSS_NONE
+            assert solver.telemetry.exhaustive_plies >= BALANCED_PROOF_PLIES

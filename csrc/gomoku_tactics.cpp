@@ -136,16 +136,15 @@ void GeniusPastimeSolver::clear_cache() {
     impl->exact.clear();
     impl->dfpn_table.clear();
     impl->dfpn_identities.clear();
-    impl->lemmas = {};
+    if (impl->cold_root) *impl->cold_root = {};
+    impl->dfpn_window_scratch = {};
     impl->has_lemmas = false;
     impl->vcf_disproof_bank.clear();
     impl->has_vcf_disproofs = false;
     impl->vct_disproof_bank.clear();
     impl->has_vct_disproofs = false;
-    impl->semantic_cache = {};
-    impl->semantic_next = 0;
+    impl->shared_vct_disproofs = nullptr;
     impl->has_semantic_cache = false;
-    impl->incidence_disproofs = {};
     impl->three_goal_memo.clear();
     impl->four_goal_memo.clear();
 }
@@ -240,6 +239,17 @@ TSSResult GeniusPastimeSolver::solve(int player, double limit_ms) {
     const auto now = Clock::now();
     const auto duration = std::chrono::microseconds(int64_t(limit_ms * 1000));
     b.hard_deadline = now + duration;
+    const bool reuse = dfpn_adaptive_config() && duration >= Impl::MinAdaptiveSearchTime;
+    auto solved = [&](bool fresh = true) {
+        if (reuse && fresh && Clock::now() + std::chrono::microseconds(250) < b.hard_deadline)
+            b.remember_root_certificate(p, legal_count, active_proof);
+        return TSSResult{TSS_WIN, active_proof->my_move, active_proof->depth,
+                         Impl::principal(active_proof), false, active_proof};
+    };
+    if (reuse && (active_proof = b.find_root_certificate(p, legal_count, legal_count))) {
+        ++telemetry.dfpn_symmetric_proofs;
+        return solved(false);
+    }
     b.total_node_budget = uint64_t(node_budget);
     b.lemma_attempts_remaining = 64;
 
@@ -272,8 +282,7 @@ TSSResult GeniusPastimeSolver::solve(int player, double limit_ms) {
         active_proof = b.attack(p, b.root_cap, AttackMode::Vcf, true);
         if (active_proof) {
             if (Clock::now() < b.hard_deadline) b.remember_lemma(active_proof, p);
-            return {TSS_WIN, active_proof->my_move, active_proof->depth,
-                    Impl::principal(active_proof), false, active_proof};
+            return solved();
         }
     }
 
@@ -283,8 +292,7 @@ TSSResult GeniusPastimeSolver::solve(int player, double limit_ms) {
             b.root_cap = std::min(depth, legal_count);
             active_proof = b.attack(p, b.root_cap, AttackMode::Vct);
             if (active_proof)
-                return {TSS_WIN, active_proof->my_move, active_proof->depth,
-                        Impl::principal(active_proof), false, active_proof};
+                return solved();
             if (b.stopped) break;
             completed_shallow_vct = b.root_cap;
             if (b.root_cap == legal_count) break;
@@ -435,8 +443,7 @@ TSSResult GeniusPastimeSolver::solve(int player, double limit_ms) {
             }
             if (active_proof) {
                 telemetry.dfpn_root_wins += pass.defense_moves >= 0;
-                return {TSS_WIN, active_proof->my_move, active_proof->depth,
-                        Impl::principal(active_proof), false, active_proof};
+                return solved();
             }
         }
     }
@@ -467,7 +474,10 @@ TSSResult GeniusPastimeSolver::solve(int player, double limit_ms) {
             const uint64_t rem_nodes = telemetry.total_nodes < b.total_node_budget
                 ? b.total_node_budget - telemetry.total_nodes : 0;
             if (rem_time >= std::chrono::milliseconds(5) && rem_nodes >= 2048) {
-                b.deadline = b.hard_deadline - std::min<Clock::duration>(std::chrono::microseconds(2750), rem_time / 8);
+                // Preserve the established tactical search in a short tail.
+                // Full-play starts with its own budget and can adapt earlier.
+                const bool allow_adaptive = rem_time >= Impl::MinAdaptiveTailTime;
+                b.deadline = b.hard_deadline - b.certificate_budget(rem_time, allow_adaptive);
                 const uint64_t cert_nodes = std::min<uint64_t>(1024, rem_nodes / 16);
                 b.phase_node_limit = b.total_node_budget - cert_nodes;
                 b.root_cap = legal_count;
@@ -486,7 +496,8 @@ TSSResult GeniusPastimeSolver::solve(int player, double limit_ms) {
                 struct ClearLedger { Impl& b; ~ClearLedger() { b.ledger = nullptr; } } clear{b};
                 b.ledger = &ledger;
                 bool root_disproved = false;
-                active_proof = b.run_full_dfpn_parallel(p, legal_count, dfpn_worker_count(), &root_disproved);
+                active_proof = b.run_full_dfpn_parallel(p, legal_count, dfpn_worker_count(),
+                                                        &root_disproved, allow_adaptive);
                 if (active_proof) ++telemetry.dfpn_root_wins;
                 else if (root_disproved && !telemetry.extract_misses) {
                     telemetry.exhaustive_plies = legal_count;
@@ -513,8 +524,7 @@ TSSResult GeniusPastimeSolver::solve(int player, double limit_ms) {
     }
 
     if (active_proof) {
-        return {TSS_WIN, active_proof->my_move, active_proof->depth,
-                Impl::principal(active_proof), false, active_proof};
+        return solved();
     }
     return {b.stopped ? TSS_TIMEOUT : TSS_NONE, forced, 0, {}, false, {}};
 }
@@ -556,10 +566,21 @@ TSSResult GeniusPastimeSolver::solve_play(int player, double limit_ms) {
     const auto now = Clock::now();
     const auto duration = std::chrono::microseconds(int64_t(limit_ms * 1000));
     b.hard_deadline = now + duration;
+    const bool reuse = dfpn_adaptive_config() && duration >= Impl::MinAdaptiveSearchTime;
+    auto solved = [&](bool fresh = true) {
+        if (reuse && fresh && Clock::now() + std::chrono::microseconds(250) < b.hard_deadline)
+            b.remember_root_certificate(p, legal_count, active_proof);
+        return TSSResult{TSS_WIN, active_proof->my_move, active_proof->depth,
+                         Impl::principal(active_proof), false, active_proof};
+    };
+    if (reuse && (active_proof = b.find_root_certificate(p, legal_count, legal_count))) {
+        ++telemetry.dfpn_symmetric_proofs;
+        return solved(false);
+    }
     // One clock for every search node. Leave a small tail only to validate
     // and materialize the already found certificate, never for another search phase.
     b.deadline = b.hard_deadline -
-        std::min(std::chrono::microseconds(2750), duration / 8);
+        b.certificate_budget(duration);
     b.total_node_budget = uint64_t(node_budget);
     // Reserve time and nodes inside the caller's cap for producing a complete witness.
     const auto certificate_nodes = std::min<uint64_t>(1024, b.total_node_budget/16);
@@ -585,8 +606,7 @@ TSSResult GeniusPastimeSolver::solve_play(int player, double limit_ms) {
         active_proof = b.run_full_dfpn_parallel(p, legal_count, dfpn_worker_count(), &root_disproved);
     if(active_proof) {
         ++telemetry.dfpn_root_wins;
-        return {TSS_WIN, active_proof->my_move, active_proof->depth,
-                Impl::principal(active_proof), false, active_proof};
+        return solved();
     }
     if (root_disproved && !telemetry.extract_misses) {
         telemetry.exhaustive_plies = legal_count;
@@ -609,8 +629,15 @@ TSSResult GeniusPastimeSolver::solve_bounded(int player, int max_plies, double l
     if (b.completed[p] && b.completed[1 - p]) return {};
     if (b.completed[p]) return {TSS_WIN, -1, 0, {}, false, {}};
     if (b.completed[1 - p]) return {TSS_LOSS, -1, 0, {}, true, {}};
-    b.root_cap = std::min(max_plies, b.legal.count());
+    const int free = b.legal.count();
+    b.root_cap = std::min(max_plies, free);
     if (b.root_cap == 0) return {};
+    if (dfpn_adaptive_config() && limit_ms >= 9 &&
+        (active_proof = b.find_root_certificate(p, b.root_cap, free))) {
+        ++telemetry.dfpn_symmetric_proofs;
+        return {TSS_WIN, active_proof->my_move, active_proof->depth,
+                Impl::principal(active_proof), false, active_proof};
+    }
     if (b.table.empty()) b.table.resize(TableSize);
     b.deadline = Clock::now() + std::chrono::microseconds(int64_t(limit_ms * 1000));
     b.hard_deadline = b.deadline;

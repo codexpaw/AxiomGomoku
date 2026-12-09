@@ -100,6 +100,26 @@ std::shared_ptr<const BoardGeometry> geometry_for(int size) {
                 placement_keys[m][p] = mix(2 * m + 1 + p);
                 placement_keys2[m][p] = uint32_t(mix(0x7ef49024b2c99e9ULL + 2 * m + 1 + p));
             }
+        for (int f = 0; f < 8; ++f) {
+            for (int m = 0; m < cells; ++m) {
+                int r = m / size, c = m % size;
+                if (f & 1) std::swap(r, c);
+                if (f & 2) r = size - 1 - r;
+                if (f & 4) c = size - 1 - c;
+                const int mapped = r * size + c;
+                g->sym_to[f][m] = uint16_t(mapped);
+                g->sym_from[f][mapped] = uint16_t(m);
+            }
+        }
+        for (int m = 0; m < cells; ++m) {
+            for (int p = 0; p < 2; ++p) {
+                for (int f = 0; f < 8; ++f) {
+                    const int mapped = g->sym_to[f][m];
+                    g->placement_keys_d4[m][p][f] = placement_keys[mapped][p];
+                    g->placement_keys2_d4[m][p][f] = placement_keys2[mapped][p];
+                }
+            }
+        }
         constexpr int dr[] = {0, 1, 1, 1};
         constexpr int dc[] = {1, 0, 1, -1};
         auto geom=std::make_shared<std::vector<WindowGeom>>();
@@ -193,6 +213,7 @@ auto GeniusPastimeSolver::Impl::load(const int8_t input[25][25]) -> void {
             if (legal.has(m) && !live_window_count[m]) dead_cells.set(m);
         line_live_threes = {};
         line_three_tracking = {};
+        workspace_initialized = true;
     }
 
 auto GeniusPastimeSolver::Impl::load_neighbor(const int8_t input[25][25]) -> void {
@@ -223,6 +244,14 @@ auto GeniusPastimeSolver::Impl::load_neighbor(const int8_t input[25][25]) -> voi
 
 auto GeniusPastimeSolver::Impl::change(int m, int p, bool play, bool measure) -> void {
         hash ^= placement_keys[m][p]; hash2 ^= placement_keys2[m][p];
+        if (d4_active) {
+            const auto& k1 = placement_keys_d4[m][p];
+            const auto& k2 = placement_keys2_d4[m][p];
+            for (int f = 0; f < 8; ++f) {
+                hash_d4[f] ^= k1[f];
+                hash2_d4[f] ^= k2[f];
+            }
+        }
         for (int d = 0; d < 4; ++d) line_bits[p][d][cell_line[m][d]] ^= (1u << cell_pos[m][d]);
         if (play) {
             legal.clear(m);

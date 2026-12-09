@@ -52,7 +52,7 @@ def main():
     parser.add_argument("--keep-champions", type=int, default=5)
     parser.add_argument("--local-stem", action="store_true", help="Use the historical MLP with 3x3 residual for comparison")
     parser.add_argument("--device", default=os.environ.get("GOMOKU_DEVICE"))
-    parser.add_argument("--eval-device", default="cpu")
+    parser.add_argument("--eval-device", default=None, help="Evaluation device (default: CUDA when available, otherwise CPU); use cpu to override")
     parser.add_argument("--self-play-workers", type=int, help="Independent self-play graphs (default: 2 on CUDA, 1 on CPU)")
     parser.add_argument("--proof-guide-evals", type=int, help="Optional KillerNet evaluations per guided tactical search")
     execution = parser.add_mutually_exclusive_group()

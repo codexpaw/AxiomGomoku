@@ -88,7 +88,9 @@ struct SolverTelemetry {
     uint64_t raw_roots = 0, extract_misses = 0;
     uint64_t dfpn_shared_reads = 0, dfpn_shared_hits = 0, dfpn_shared_writes = 0;
     uint64_t dfpn_shared_reservations = 0;
-    uint64_t dfpn_proofs = 0;
+    uint64_t dfpn_speculations = 0, dfpn_yields = 0, dfpn_shared_refreshes = 0;
+    uint64_t dfpn_probe_skips = 0, dfpn_returned_credit = 0, dfpn_forced_steps = 0;
+    uint64_t dfpn_proofs = 0, dfpn_symmetric_proofs = 0, dfpn_parallel_certificates = 0;
     uint64_t dfpn_root_wins = 0;
     uint64_t exact_proof_hits = 0;
     uint64_t potential_prunes = 0;
@@ -136,6 +138,12 @@ struct SolverTelemetry {
     uint64_t component_potential_prunes = 0;
     uint64_t component_gains_pruned = 0;
     uint64_t vcf_zone_extensions = 0;
+    uint64_t parallel_setup_us = 0;
+    uint64_t workspace_reuses = 0;
+    uint64_t workspace_delta_syncs = 0;
+    uint64_t pruner_skips = 0;
+    uint64_t d4_tt_lookups = 0;
+    uint64_t d4_tt_hits = 0;
     int exhaustive_plies = 0;
 };
 

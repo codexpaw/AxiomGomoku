@@ -94,17 +94,8 @@ auto GeniusPastimeSolver::Impl::es_window_disproof(int p, bool attack_turn) cons
         return false;
     }
 
-auto GeniusPastimeSolver::Impl::horizon_free_pairing_disproof(int attacker, bool attack_turn) -> bool {
+auto GeniusPastimeSolver::Impl::exact_pairing_disproof(int attacker) -> bool {
         const int defender = 1 - attacker;
-        if (live_windows[attacker] <= 0) {
-            ++stats->unilateral_dead_prunes;
-            return true;
-        }
-        if (es_window_disproof(attacker, attack_turn)) {
-            ++stats->es_horizon_free_prunes;
-            return true;
-        }
-        if (!attack_turn && component_es_horizon_free(attacker, false).no_win) return true;
         if (live_windows[attacker] > 20 || legal.count() > 36) return false;
         std::array<uint64_t, 20> edges{};
         int n_edges = 0;
@@ -135,6 +126,19 @@ auto GeniusPastimeSolver::Impl::horizon_free_pairing_disproof(int attacker, bool
             return true;
         }
         return false;
+    }
+
+auto GeniusPastimeSolver::Impl::horizon_free_pairing_disproof(int attacker, bool attack_turn) -> bool {
+        if (live_windows[attacker] <= 0) {
+            ++stats->unilateral_dead_prunes;
+            return true;
+        }
+        if (es_window_disproof(attacker, attack_turn)) {
+            ++stats->es_horizon_free_prunes;
+            return true;
+        }
+        if (!attack_turn && component_es_horizon_free(attacker, false).no_win) return true;
+        return exact_pairing_disproof(attacker);
     }
 
 auto GeniusPastimeSolver::Impl::component_es_horizon_free(int attacker, bool attack_turn) -> ComponentEsResult {
@@ -569,7 +573,7 @@ auto GeniusPastimeSolver::Impl::solve_small_kernel(int p, int remaining, bool at
         if (remaining >= 5 && k <= 12) {
             incidence = detail::incidence_key(a_masks, d_masks, k, remaining, inert_count, attack_turn);
             if (incidence.vertices) {
-                reuse = &incidence_disproofs[detail::incidence_digest(incidence) & (incidence_disproofs.size() - 1)];
+                reuse = &cold().incidence_disproofs[detail::incidence_digest(incidence) & (cold().incidence_disproofs.size() - 1)];
                 if (*reuse == incidence) {
                     ++stats->incidence_cache_hits;
                     return {SmallKernelOutcome::Kind::NoWin, -1};

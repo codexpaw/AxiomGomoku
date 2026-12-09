@@ -1,6 +1,153 @@
 #include "tactics_impl.h"
 
+#include <condition_variable>
+#include <deque>
+#include <future>
+
 namespace gomoku {
+namespace {
+
+template<class Workspace>
+class DfpnWorkers {
+public:
+    explicit DfpnWorkers(unsigned size) : capacity(size) {
+        workspaces.resize(capacity);
+        free_slots.reserve(capacity);
+        for (unsigned i = 0; i < capacity; ++i) free_slots.push_back(capacity - 1 - i);
+        workers.reserve(capacity);
+        for (unsigned i = 0; i < capacity; ++i)
+            workers.emplace_back([this](std::stop_token stop) { run(stop); });
+    }
+
+    template<class Prepare>
+    std::future<void> submit_prepared(Prepare&& prepare) {
+        {
+            std::lock_guard guard(lock);
+            if (in_flight + (capacity - free_slots.size()) >= capacity) return {};
+            ++in_flight;
+        }
+        try {
+            std::packaged_task<void()> task([this, job = prepare()]() mutable {
+                struct Release { DfpnWorkers& pool; ~Release() { pool.release(); } } done{*this};
+                job();
+            });
+            auto result = task.get_future();
+            {
+                std::lock_guard guard(lock);
+                queue.emplace_back(std::move(task));
+            }
+            ready.notify_one();
+            return result;
+        } catch (...) {
+            release();
+            throw;
+        }
+    }
+
+    // Slot-bound persistent Impl workspace: eliminates per-search heap allocation
+    // and enables O(delta) board sync across consecutive searches.
+    template<class Prepare>
+    std::future<void> submit_with_workspace(int size, SolverTelemetry& telemetry, Prepare&& prepare) {
+        unsigned slot = 0;
+        std::unique_ptr<Workspace> ws;
+        {
+            std::lock_guard guard(lock);
+            if (free_slots.empty() || in_flight + (capacity - free_slots.size()) >= capacity) return {};
+            slot = free_slots.back();
+            free_slots.pop_back();
+            ws = std::move(workspaces[slot]);
+        }
+        auto release_slot = [&](std::unique_ptr<Workspace>&& returned) {
+            if (returned) {
+                returned->stats = nullptr;
+                returned->parallel_dfpn = nullptr;
+                returned->shared_certificate_table = nullptr;
+                returned->ledger = nullptr;
+                returned->shared_vct_disproofs = nullptr;
+            }
+            std::lock_guard guard(lock);
+            workspaces[slot] = std::move(returned);
+            free_slots.push_back(slot);
+        };
+        try {
+            if (!ws || ws->size != size)
+                ws = std::make_unique<Workspace>(size, telemetry, geometry_for(size));
+            else
+                ++telemetry.workspace_reuses;
+            auto job = prepare(*ws);
+            std::packaged_task<void()> task([this, slot, ws = std::move(ws), job = std::move(job)]() mutable {
+                struct Release {
+                    DfpnWorkers& pool;
+                    unsigned slot;
+                    std::unique_ptr<Workspace>& ws;
+                    ~Release() {
+                        if (ws) {
+                            ws->stats = nullptr;
+                            ws->parallel_dfpn = nullptr;
+                            ws->shared_certificate_table = nullptr;
+                            ws->ledger = nullptr;
+                            ws->shared_vct_disproofs = nullptr;
+                        }
+                        std::lock_guard guard(pool.lock);
+                        pool.workspaces[slot] = std::move(ws);
+                        pool.free_slots.push_back(slot);
+                    }
+                } done{*this, slot, ws};
+                job(*ws);
+            });
+            auto result = task.get_future();
+            {
+                std::lock_guard guard(lock);
+                queue.emplace_back(std::move(task));
+            }
+            ready.notify_one();
+            return result;
+        } catch (...) {
+            release_slot(std::move(ws));
+            throw;
+        }
+    }
+
+private:
+    void release() {
+        std::lock_guard guard(lock);
+        --in_flight;
+    }
+
+    void run(std::stop_token stop) {
+        for (;;) {
+            std::packaged_task<void()> task;
+            {
+                std::unique_lock guard(lock);
+                if (!ready.wait(guard, stop, [&] { return !queue.empty(); })) return;
+                task = std::move(queue.front());
+                queue.pop_front();
+            }
+            task();
+        }
+    }
+
+    const unsigned capacity;
+    unsigned in_flight = 0;
+    std::mutex lock;
+    std::condition_variable_any ready;
+    std::deque<std::packaged_task<void()>> queue;
+    std::vector<std::unique_ptr<Workspace>> workspaces;
+    std::vector<unsigned> free_slots;
+    std::vector<std::jthread> workers;
+};
+
+template<class Workspace>
+DfpnWorkers<Workspace>& dfpn_workers() {
+    const unsigned requested = unsigned(std::max(1, dfpn_worker_count() - 1));
+    const unsigned hw_helpers = std::max(1u, std::thread::hardware_concurrency()) - 1u;
+    static DfpnWorkers<Workspace> pool(std::min(7u, std::max(1u, std::max(hw_helpers, requested))));
+    return pool;
+}
+
+}  // namespace
+
+
 
 auto GeniusPastimeSolver::Impl::certify_sibling_zone(const Proof& source, int attacker, int horizon,
                                Moves& support, unsigned& quota, Clock::time_point cutoff) -> Proof {
@@ -168,7 +315,7 @@ auto GeniusPastimeSolver::Impl::certify_sibling_zone(const Proof& source, int at
 
 auto GeniusPastimeSolver::Impl::support_plan(int attacker, int remaining, AttackMode mode) -> std::optional<SupportPlan> {
         const uint8_t tag = uint8_t(2*static_cast<int>(mode)+attacker);
-        const uint64_t key = hash ^ mix(0x70f12u+tag);
+        const uint64_t key = support_key(attacker, mode);
         auto read = [&](const SupportPlans& plans)->std::optional<SupportPlan> {
             const auto [begin,end] = plans.equal_range(key);
             for (auto it=begin;it!=end;++it) {
@@ -179,6 +326,10 @@ auto GeniusPastimeSolver::Impl::support_plan(int attacker, int remaining, Attack
         };
         if (!ledger) return read(support_plans);
         auto& shard=ledger->shards[(key>>17)&63];
+        // Absence can skip the lock. A set bit still requires exact board
+        // identity and an applicable proof under the same lock as publication.
+        if (!(shard.plan_presence.load(std::memory_order_acquire) & support_fingerprint(key)))
+            return std::nullopt;
         std::lock_guard lock(shard.lock);
         return read(shard.plans);
     }
@@ -479,16 +630,15 @@ auto GeniusPastimeSolver::Impl::attack(int p, int remaining, AttackMode mode, bo
 auto GeniusPastimeSolver::Impl::dfpn_unary(int attacker,int depth,int max_ply,AttackMode mode,
                          uint32_t th_pn,uint32_t th_dn,int def_budget,
                          uint64_t key,uint32_t check,uint8_t meta,int move,bool is_or,int omitted_win_plies,
-                         Moves* touched_out) -> DfpnResult {
+                         Moves* touched_out, uint8_t frame) -> DfpnResult {
         const int remaining=max_ply-depth;
         const int mover=is_or?attacker:1-attacker;
         const auto child_meta=dfpn_meta(mode,!is_or,def_budget,false);
-        const auto child_key=dfpn_child_key(move,mover,attacker,child_meta);
-        const auto child_check=dfpn_check(hash2^placement_keys2[move][mover],attacker,child_meta);
+        const auto [child_key, child_check, child_frame] = child_dfpn_key(move, mover, attacker, child_meta);
         DfpnResult child{1,is_or || moves[mover][1].has(move) ? 1u : 2u};
         auto read=[&](bool final_only) {
             DfpnEntry stored;
-            if (dfpn_lookup(child_key,child_check,child_meta,remaining-1,stored,false,move,mover) &&
+            if (dfpn_lookup(child_key,child_check,child_meta,remaining-1,stored,false,move,mover,false,child_frame) &&
                 (!final_only || stored.pn==0 || stored.dn==0))
                 child={stored.pn,stored.dn,stored.best_move, (stored.flags&1u)!=0,
                        child.used_tt || stored.dn==0,(stored.flags&2u)!=0,stored.proved_plies};
@@ -501,7 +651,10 @@ auto GeniusPastimeSolver::Impl::dfpn_unary(int attacker,int depth,int max_ply,At
             if(parallel_dfpn)++stats->dfpn_shared_reservations;
             ParallelDfpn::Reservation reservation(parallel_dfpn,child_key);
             ScopedMove play(*this,move,mover);
-            if(is_or) {
+            if (adaptive_dfpn() && !touched_out && def_budget == 0 &&
+                dfpn_forced_reply(attacker, remaining - 1, !is_or) >= 0) {
+                child = dfpn_forced_line(attacker, depth + 1, max_ply, th_pn, th_dn, !is_or);
+            } else if(is_or) {
                 Moves seen;
                 seen.set(move);
                 child=dfpn_and(attacker,depth+1,max_ply,mode,th_pn,th_dn,def_budget,false,touched_out?&seen:nullptr);
@@ -511,12 +664,78 @@ auto GeniusPastimeSolver::Impl::dfpn_unary(int attacker,int depth,int max_ply,At
             }
             any_tt|=child.used_tt;
         }
-        if(stopped)return {1,1,move,true,true,false};
+        if (stopped) return yield_dfpn(key, check, meta, remaining, child.pn, child.dn, move, false, frame);
+        if (child.partial) return child;
+
         const int win_plies=child.pn==0 ? std::max(1+child.proved_plies,omitted_win_plies) : 0;
         const bool exact_dis = (mode == AttackMode::Full && child.dn == 0);
-        dfpn_store(key,check, meta,remaining,child.pn,child.dn,move,child.hit_depth_cap || exact_dis,false,win_plies,exact_dis);
+        dfpn_store(key,check, meta,remaining,child.pn,child.dn,move,child.hit_depth_cap || exact_dis,false,win_plies,exact_dis,frame);
         return {child.pn,child.dn,move,child.hit_depth_cap || exact_dis,any_tt,false,win_plies};
     }
+
+auto GeniusPastimeSolver::Impl::dfpn_forced_line(int attacker, int depth, int max_ply,
+        uint32_t th_pn, uint32_t th_dn, bool is_or) -> DfpnResult {
+    struct Step {
+        uint64_t key;
+        uint32_t check;
+        uint16_t remaining;
+        int16_t reply;
+        uint8_t meta, mover, omitted, frame;
+    };
+    std::array<Step, 12> path;
+    unsigned length = 0;
+    // Each implicit sibling loses to the existing five threat. At an OR
+    // node it cannot prove a win; at an AND node its proof takes two plies.
+    struct Undo {
+        Impl& b;
+        std::array<Step, 12>& path;
+        unsigned& length;
+        ~Undo() {
+            while (length) {
+                const auto& step = path[--length];
+                b.change(step.reply, step.mover, false);
+            }
+        }
+    } undo{*this, path, length};
+    while (length < path.size()) {
+        const int remaining = max_ply - depth;
+        const int reply = dfpn_forced_reply(attacker, remaining, is_or);
+        if (reply < 0) break;
+        const int mover = is_or ? attacker : 1 - attacker;
+        const auto meta = dfpn_meta(AttackMode::Full, is_or, 0, false);
+        const auto [key, check, frame] = current_dfpn_key(attacker, meta);
+        // Preserve cached thresholds, terminals and their exact identity checks.
+        if (parallel_dfpn->possibly_cached(key, false)) break;
+        ++stats->dfpn_nodes;
+        if (!tick(depth)) break;
+        path[length++] = {key, check, uint16_t(remaining),
+                          int16_t(reply), meta, uint8_t(mover), uint8_t(is_or ? 0 : 2), frame};
+        change(reply, mover, true);
+
+        ++depth;
+        is_or = !is_or;
+    }
+    stats->dfpn_forced_steps += length;
+    DfpnResult result;
+    if (!stopped) result = is_or
+        ? dfpn_or(attacker, depth, max_ply, AttackMode::Full, th_pn, th_dn)
+        : dfpn_and(attacker, depth, max_ply, AttackMode::Full, th_pn, th_dn);
+    while (length) {
+        const auto& step = path[--length];
+        change(step.reply, step.mover, false);
+        if (stopped) {
+            result = yield_dfpn(step.key, step.check, step.meta, step.remaining, result.pn, result.dn, step.reply, false, step.frame);
+        } else if (!result.partial) {
+            const bool disproof = result.dn == 0;
+            result.proved_plies = result.pn == 0 ? std::max(1 + result.proved_plies, int(step.omitted)) : 0;
+            result.best_move = step.reply;
+            result.hit_depth_cap |= disproof;
+            dfpn_store(step.key, step.check, step.meta, step.remaining, result.pn, result.dn,
+                       step.reply, result.hit_depth_cap, false, result.proved_plies, disproof, step.frame);
+        }
+    }
+    return result;
+}
 
 auto GeniusPastimeSolver::Impl::dfpn_or(int attacker, int depth, int max_ply, AttackMode mode,
                        uint32_t th_pn, uint32_t th_dn, int def_budget,
@@ -527,27 +746,28 @@ auto GeniusPastimeSolver::Impl::dfpn_or(int attacker, int depth, int max_ply, At
         const int defender = 1 - attacker;
         const int remaining = max_ply - depth;
         const uint8_t meta = dfpn_meta(mode, true, def_budget, false);
-        const uint64_t key = dfpn_key(hash, attacker, meta);
-        const uint32_t check = dfpn_check(hash2, attacker, meta);
+        DfpnAttempt attempt(*this);
+        const auto [key, check, d4_frame] = current_dfpn_key(attacker, meta);
 
         // 1. Instant axioms
         if (depth >= max_ply) return {INF_PN, 0, -1, true, false, false};
-        if (depth == 0) {
+        if (depth == 0 || adaptive_dfpn()) {
             DfpnEntry root_cached;
-            if (dfpn_lookup(key, check, meta, remaining, root_cached) && (root_cached.pn == 0 || (mode != AttackMode::Full && root_cached.dn == 0))) {
+            if (dfpn_lookup(key, check, meta, remaining, root_cached, false, -1, -1, false, d4_frame) && (root_cached.pn == 0 || (root_cached.dn == 0 && (mode != AttackMode::Full ||
+                    (adaptive_dfpn() && (root_cached.flags & 4u)))))) {
                 return {root_cached.pn, root_cached.dn, root_cached.best_move,
                         (root_cached.flags & 1u) != 0, true, (root_cached.flags & 2u) != 0, root_cached.proved_plies};
             }
         }
         const int win5 = moves[attacker][2].first();
         if (win5 >= 0) {
-            dfpn_store(key, check, meta, remaining, 0, INF_PN, win5, false, false, 1);
+            dfpn_store(key, check, meta, remaining, 0, INF_PN, win5, false, false, 1, false, d4_frame);
             return {0, INF_PN, win5, false, false, false, 1};
         }
         const auto& checks = moves[defender][2];
         if (checks.multiple()) {
             if (touched_out) touched_out->add(checks);
-            dfpn_store(key, check, meta, remaining, INF_PN, 0, checks.first(), false, false, 0, true);
+            dfpn_store(key, check, meta, remaining, INF_PN, 0, checks.first(), false, false, 0, true, d4_frame);
             return {INF_PN, 0, checks.first(), false, false, false};
         }
         // Any non-five win takes at least 3 more plies (depth+2 < max_ply).
@@ -556,31 +776,133 @@ auto GeniusPastimeSolver::Impl::dfpn_or(int attacker, int depth, int max_ply, At
         }
         if (legal == dead_cells) {
             stats->dead_cell_prunes += legal.count();
-            dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, false, false, 0, true);
+            dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, false, false, 0, true, d4_frame);
             return {INF_PN, 0, -1, false, true, false};
         }
-        if (horizon_free_pairing_disproof(attacker, true)) {
-            dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, false, false, 0, true);
-            return {INF_PN, 0, -1, false, true, false};
-        }
-        if (certify_no_win(attacker, remaining, /*attack_turn=*/true) ||
-            ((remaining+1)/2 == 3 && three_goal_verdict(attacker, true) == 0)) {
-            dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, true, false, 0, true);
-            return {INF_PN, 0, -1, true, false, false};
-        }
-        const auto es_comp = component_es_horizon_free(attacker, true);
-        if (es_comp.no_win) {
-            dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, false, false, 0, true);
-            return {INF_PN, 0, -1, false, true, false};
-        }
-        const auto comp_pot = component_potential_analysis(attacker, remaining, /*attack_turn=*/true);
-        if (comp_pot.no_win) {
-            dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, true, false, 0, true);
-            return {INF_PN, 0, -1, true, false, false};
+        if (!expensive_work_available()) return {1, 1, -1, true, true, false};
+
+        auto lease = dfpn_or_frames.borrow();
+        auto& frame = lease.frame;
+        auto& cands = frame.cands;
+        auto& [candidate_store, child_store, pending_sleep, pending_defense, pending_quiet,
+               pending_att_dead, cur_root_threats, move_touched, order_sleep, order_defense,
+               order_quiet, order_att_dead] = frame;
+        order_sleep.cursor = order_defense.cursor = order_quiet.cursor = order_att_dead.cursor = 0;
+        int pending_sleep_count = 0, pending_defense_count = 0, pending_quiet_count = 0, pending_att_dead_count = 0;
+        bool quiet_unclassified = false;
+        bool defender_fork_projection = false;
+        const int forced = checks.first();
+        const bool limited = remaining <= 6 && mode != AttackMode::Full;
+        const bool apply_comp_filter_init = false;
+        bool apply_comp_filter = apply_comp_filter_init;
+
+        ComponentEsResult es_comp{};
+        ComponentPotResult comp_pot{};
+        if (adaptive_dfpn() && detail::dfpn_feature_enabled(detail::FeaturePrunerUtility)) {
+            // Tier 0: always-on O(1) horizon-free axioms.
+            if (live_windows[attacker] <= 0) {
+                ++stats->unilateral_dead_prunes;
+                dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, false, false, 0, true, d4_frame);
+                return {INF_PN, 0, -1, false, true, false};
+            }
+            if (es_window_disproof(attacker, true)) {
+                ++stats->es_horizon_free_prunes;
+                dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, false, false, 0, true, d4_frame);
+                return {INF_PN, 0, -1, false, true, false};
+            }
+            const int legal_n = legal.count();
+            const unsigned reg = detail::PrunerBandit::regime(true, remaining, legal_n);
+            auto run_pruner = [&](detail::PrunerId id, auto&& body) -> bool {
+                bool sample = false;
+                if (!pruner_bandit.should_run(reg, id, dfpn_urgent, sample)) {
+                    ++stats->pruner_skips;
+                    return false;
+                }
+                const auto t0 = sample ? Clock::now() : Clock::time_point{};
+                const auto [hit, partial] = body();
+                uint32_t cost_10ns = 0;
+                if (sample) {
+                    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t0).count();
+                    cost_10ns = uint32_t(std::max<int64_t>(4, ns / 10));
+                }
+                pruner_bandit.observe(reg, id, hit, partial, remaining, legal_n, cost_10ns);
+                return hit;
+            };
+
+            // Group A (horizon-free): dynamically order pairing vs component ES by utility.
+            const bool can_pair = live_windows[attacker] <= 20 && legal_n <= 36;
+            const bool can_es_comp = live_windows[attacker] <= 160 && legal_n <= 64;
+            const bool pair_first = can_pair && (!can_es_comp ||
+                pruner_bandit.utility(reg, detail::PrunerId::HorizonPairing) >=
+                pruner_bandit.utility(reg, detail::PrunerId::ComponentEs));
+            auto try_pair = [&]() -> bool {
+                return can_pair && run_pruner(detail::PrunerId::HorizonPairing, [&] {
+                    const bool h = exact_pairing_disproof(attacker);
+                    return std::pair{h, false};
+                });
+            };
+            auto try_es_comp = [&]() -> bool {
+                return can_es_comp && run_pruner(detail::PrunerId::ComponentEs, [&] {
+                    es_comp = component_es_horizon_free(attacker, true);
+                    return std::pair{es_comp.no_win, es_comp.has_losing_gains};
+                });
+            };
+            if (pair_first ? (try_pair() || try_es_comp()) : (try_es_comp() || try_pair())) {
+                dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, false, false, 0, true, d4_frame);
+                return {INF_PN, 0, -1, false, true, false};
+            }
+
+            // Group B (horizon-bounded): cheap potential first, then utility-ordered heavy pruners.
+            if (certify_no_win(attacker, remaining, /*attack_turn=*/true)) {
+                dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, true, false, 0, true, d4_frame);
+                return {INF_PN, 0, -1, true, false, false};
+            }
+            const int att_turns = (remaining + 1) / 2;
+            const bool can_three = att_turns == 3 && eligible_windows(attacker, 0) <= ThreeGoalCapacity;
+            const bool can_cpot = att_turns == 3 || att_turns == 4;
+            const bool three_first = can_three && (!can_cpot ||
+                pruner_bandit.utility(reg, detail::PrunerId::ThreeGoal) >=
+                pruner_bandit.utility(reg, detail::PrunerId::ComponentPot));
+            auto try_three = [&]() -> bool {
+                return can_three && run_pruner(detail::PrunerId::ThreeGoal, [&] {
+                    const bool h = three_goal_verdict(attacker, true) == 0;
+                    return std::pair{h, false};
+                });
+            };
+            auto try_cpot = [&]() -> bool {
+                return can_cpot && run_pruner(detail::PrunerId::ComponentPot, [&] {
+                    comp_pot = component_potential_analysis(attacker, remaining, /*attack_turn=*/true);
+                    return std::pair{comp_pot.no_win, comp_pot.filter_gains};
+                });
+            };
+            if (three_first ? (try_three() || try_cpot()) : (try_cpot() || try_three())) {
+                dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, true, false, 0, true, d4_frame);
+                return {INF_PN, 0, -1, true, false, false};
+            }
+        } else {
+            if (horizon_free_pairing_disproof(attacker, true)) {
+                dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, false, false, 0, true, d4_frame);
+                return {INF_PN, 0, -1, false, true, false};
+            }
+            if (certify_no_win(attacker, remaining, /*attack_turn=*/true) ||
+                ((remaining+1)/2 == 3 && three_goal_verdict(attacker, true) == 0)) {
+                dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, true, false, 0, true, d4_frame);
+                return {INF_PN, 0, -1, true, false, false};
+            }
+            es_comp = component_es_horizon_free(attacker, true);
+            if (es_comp.no_win) {
+                dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, false, false, 0, true, d4_frame);
+                return {INF_PN, 0, -1, false, true, false};
+            }
+            comp_pot = component_potential_analysis(attacker, remaining, /*attack_turn=*/true);
+            if (comp_pot.no_win) {
+                dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, true, false, 0, true, d4_frame);
+                return {INF_PN, 0, -1, true, false, false};
+            }
         }
         if (comp_pot.filter_gains && checks.first() >= 0 && !comp_pot.live_gains.has(checks.first())) {
             ++stats->component_gains_pruned;
-            dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, true, false, 0, true);
+            dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, true, false, 0, true, d4_frame);
             return {INF_PN, 0, -1, true, false, false};
         }
         // Share only entries reached with the same search permissions.
@@ -604,34 +926,25 @@ auto GeniusPastimeSolver::Impl::dfpn_or(int attacker, int depth, int max_ply, At
 
         // 2. Generate Attacker candidates with Proof-Cost Heuristic weights + 57.67 KB Base-3 LUT
         using Cand = DfpnCandidate;
-        auto lease = dfpn_or_frames.borrow();
-        auto& frame = lease.frame;
-        auto& cands = frame.cands;
         cands.clear();
         // Unopened quiet siblings with identical priors form an exact OR
         // aggregate: min(PN) == their prior, sum(DN) == their count.
-        auto& [candidate_store, child_store, pending_sleep, pending_defense, pending_quiet,
-               pending_att_dead, cur_root_threats, move_touched, order_sleep, order_defense,
-               order_quiet, order_att_dead] = frame;
         pending_sleep = pending_defense = pending_quiet = pending_att_dead = cur_root_threats = {};
-        order_sleep.cursor = order_defense.cursor = order_quiet.cursor = order_att_dead.cursor = 0;
-        int pending_sleep_count=0,pending_defense_count=0,pending_quiet_count=0,pending_att_dead_count=0;
-        bool quiet_unclassified = false;
-        bool defender_fork_projection=false;
-        const int forced = checks.first();
-        const bool limited = remaining <= 6 && mode != AttackMode::Full;
+        pending_sleep_count = pending_defense_count = pending_quiet_count = pending_att_dead_count = 0;
+        quiet_unclassified = false;
+        defender_fork_projection = false;
         auto gains = limited ? bounded_gains(attacker, remaining) : legal;
         if (es_comp.has_losing_gains) {
             if (forced >= 0 && es_comp.losing_gains.has(forced)) {
                 ++stats->es_component_gains_pruned;
-                dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, false, false, 0, true);
+                dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, false, false, 0, true, d4_frame);
                 return {INF_PN, 0, -1, false, true, false};
             }
             const int before = gains.count();
             gains.remove(es_comp.losing_gains);
             stats->es_component_gains_pruned += before - gains.count();
         }
-        const bool apply_comp_filter = comp_pot.filter_gains && forced < 0;
+        apply_comp_filter = comp_pot.filter_gains && forced < 0;
         if (apply_comp_filter) {
             const int before = gains.count();
             gains.intersect(comp_pot.live_gains);
@@ -647,7 +960,7 @@ auto GeniusPastimeSolver::Impl::dfpn_or(int attacker, int depth, int max_ply, At
         if (filter_moves && (forced >= 0 ? !gains.has(forced) : gains.empty())) {
             ++stats->horizon_prunes;
             const bool cap = limited || apply_comp_filter || mode != AttackMode::Full;
-            dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, cap, false, 0, !cap);
+            dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, cap, false, 0, !cap, d4_frame);
             return {INF_PN, 0, -1, cap, !cap, false};
         }
         if (forced < 0) {
@@ -662,7 +975,7 @@ auto GeniusPastimeSolver::Impl::dfpn_or(int attacker, int depth, int max_ply, At
         if (forced >= 0) {
             if (mode==AttackMode::Full)
                 return dfpn_unary(attacker,depth,max_ply,mode,th_pn,th_dn,def_budget,
-                                  key,check,meta,forced,true,0,touched_out);
+                                  key,check,meta,forced,true,0,touched_out,d4_frame);
             cands.push_back({forced, 1, 1, false});
         } else {
             // Instant 3-ply double-four win check (strictly within max_ply -> zero extract drop!)
@@ -673,7 +986,7 @@ auto GeniusPastimeSolver::Impl::dfpn_or(int attacker, int depth, int max_ply, At
             if (depth + 3 <= max_ply) {
                 for (int m : fours) {
                     if (double_fours[attacker].has(m)) {
-                        dfpn_store(key, check, meta, remaining, 0, INF_PN, m, false, false, 3);
+                        dfpn_store(key, check, meta, remaining, 0, INF_PN, m, false, false, 3, false, d4_frame);
                         return {0, INF_PN, m, false, false, false, 3};
                     }
                 }
@@ -719,7 +1032,7 @@ auto GeniusPastimeSolver::Impl::dfpn_or(int attacker, int depth, int max_ply, At
                 const int remaining_counters = defender_four_gains - int(counters.has(m));
                 if (common_cut.empty() && !remaining_counters && remaining >= 5) {
                     ++stats->double_three_axiom_wins;
-                    dfpn_store(key, check, meta, remaining, 0, INF_PN, m, false, false, 5);
+                    dfpn_store(key, check, meta, remaining, 0, INF_PN, m, false, false, 5, false, d4_frame);
                     return {0, INF_PN, m, false, false, false, 5};
                 }
                 common_cut.add(counters);
@@ -793,7 +1106,7 @@ auto GeniusPastimeSolver::Impl::dfpn_or(int attacker, int depth, int max_ply, At
         }
 
         if (cands.empty() && !pending_sleep_count && !pending_defense_count && !pending_quiet_count && !pending_att_dead_count) {
-            dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, limited || apply_comp_filter || mode != AttackMode::Full, false, 0, defender_fork_projection && !limited && !apply_comp_filter);
+            dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, limited || apply_comp_filter || mode != AttackMode::Full, false, 0, defender_fork_projection && !limited && !apply_comp_filter, d4_frame);
             return {INF_PN, 0, -1, limited || apply_comp_filter || mode != AttackMode::Full, defender_fork_projection, false};
         }
         if (proof_guide && guide_evaluations > 0 && cands.size() > 1 && depth <= 8 &&
@@ -816,11 +1129,11 @@ auto GeniusPastimeSolver::Impl::dfpn_or(int attacker, int depth, int max_ply, At
             }
         }
 
+
         // Seed from transpositions once. A sibling cannot be reached from a
         // child's subtree because every edge adds a stone. Keep search results
         // on the stack even if another descendant evicts their TT slots.
         auto& children = child_store;
-        children.clear();
         DfpnColumn<&DfpnChildState::pn> c_pn{children};
         DfpnColumn<&DfpnChildState::dn> c_dn{children};
         DfpnColumn<&DfpnChildState::cap> c_cap{children};
@@ -836,38 +1149,57 @@ auto GeniusPastimeSolver::Impl::dfpn_or(int attacker, int depth, int max_ply, At
         const uint64_t defense_seed=dfpn_key(hash,attacker,defense_meta);
         const auto attack_check_seed = dfpn_check(hash2,attacker,attack_meta);
         const auto defense_check_seed = dfpn_check(hash2,attacker,defense_meta);
-        auto seed = [&](const Cand& cand) {
+        auto seed = [&](const DfpnCandidate& cand) {
             const uint8_t child_meta = cand.is_defense ? defense_meta : attack_meta;
-            const uint64_t child_key = (cand.is_defense ? defense_seed : attack_seed) ^ placement_keys[cand.move][attacker];
-            const auto child_check = (cand.is_defense ? defense_check_seed : attack_check_seed) ^ placement_keys2[cand.move][attacker];
+            const auto [child_key, child_check, child_frame] = d4_active
+                ? child_dfpn_key(cand.move, attacker, attacker, child_meta)
+                : DfpnKeyInfo{(cand.is_defense ? defense_seed : attack_seed) ^ placement_keys[cand.move][attacker],
+                              (cand.is_defense ? defense_check_seed : attack_check_seed) ^ placement_keys2[cand.move][attacker], 0};
             DfpnEntry cached;
-            if (dfpn_lookup(child_key, child_check, child_meta, remaining - 1, cached, false, cand.move, attacker)) {
-
-                children.push_back({child_key,child_check,cached.pn,cached.dn,cached.proved_plies,uint8_t(cached.flags&1),child_meta});
+            if (dfpn_lookup(child_key, child_check, child_meta, remaining - 1, cached, false, cand.move, attacker, false, child_frame)) {
+                DfpnChildState st{child_key,child_check,cached.pn,cached.dn,cached.proved_plies,uint8_t(cached.flags&1),child_meta};
+                st.frame = child_frame;
+                children.push_back(st);
                 any_tt |= cached.dn == 0;
             } else {
-                children.push_back({child_key,child_check,cand.init_pn,cand.init_dn,0,0,child_meta});
+                DfpnChildState st{child_key,child_check,cand.init_pn,cand.init_dn,0,0,child_meta};
+                st.frame = child_frame;
+                children.push_back(st);
             }
             delta.sync_append(c_pn,c_dn,c_cap);
         };
-        for (const auto& cand:cands) seed(cand);
+
+            children.clear();
+            for (const auto& cand : cands) seed(cand);
+
+
+
         int best_move = cands.empty() ? legal.first() : cands.front().move;
         bool best_is_def = !cands.empty() && cands.front().is_defense;
 
         uint64_t revision_seen=UINT64_MAX;
+        uint64_t next_refresh = stats->total_nodes + 96;
+        uint32_t last_pn = 1, last_dn = 1;
         while (!stopped) {
             // Cache a stamp taken *before* a scan: publication concurrent
             // with the scan invalidates our next iteration, never forgotten.
             uint64_t revision=revision_seen;
             if(parallel_dfpn)
                 revision=parallel_dfpn->terminal_revision[remaining-1].load(std::memory_order_acquire);
-            if (parallel_dfpn && revision!=revision_seen) {
+
+            if (adaptive_dfpn() && (revision != revision_seen || stats->total_nodes >= next_refresh)) {
+                revision_seen = revision;
+                const bool terminal_only = stats->total_nodes < next_refresh;
+                if (!terminal_only) next_refresh = stats->total_nodes + 96;
+                refresh_dfpn_children<true>(children, remaining - 1, attacker,
+                    [&](size_t i) { return cands[i].move; }, delta, any_tt, terminal_only);
+            } else if (parallel_dfpn && revision!=revision_seen) {
                 revision_seen=revision;
                 for (size_t i = 0; i < child_keys.size(); ++i) {
                     if (c_pn[i] == 0 || c_dn[i] == 0 ||
                         !parallel_dfpn->possibly_cached(child_keys[i], true)) continue;
                     DfpnEntry e;
-                    if (dfpn_lookup(child_keys[i], child_checks[i], child_metas[i], remaining - 1, e,true,cands[i].move,attacker) &&
+                    if (dfpn_lookup(child_keys[i], child_checks[i], child_metas[i], remaining - 1, e,true,cands[i].move,attacker,false,children[i].frame) &&
                         (e.pn == 0 || e.dn == 0)) {
                         delta.replace(i,e.pn,e.dn,(e.flags & 1u)!=0,c_pn,c_dn,c_cap);
                         c_depth[i] = e.proved_plies;
@@ -934,11 +1266,13 @@ auto GeniusPastimeSolver::Impl::dfpn_or(int attacker, int depth, int max_ply, At
             best_move = pending ? pending->first() : cands[best_i].move;
             best_is_def = !pending && cands[best_i].is_defense;
 
+            last_pn = min_pn; last_dn = clamped_dn;
             if (min_pn == 0 || clamped_dn == 0 || min_pn >= th_pn || clamped_dn >= th_dn) {
                 const int win_plies = min_pn == 0 ? 1 + c_depth[best_i] : 0;
                 const bool exact_dis = (mode == AttackMode::Full && clamped_dn == 0);
                 const bool out_cap = any_cap || limited || apply_comp_filter || exact_dis;
-                dfpn_store(key, check, meta, remaining, min_pn, clamped_dn, best_move, out_cap, best_is_def, win_plies, exact_dis);
+                dfpn_store(key, check, meta, remaining, min_pn, clamped_dn, best_move, out_cap, best_is_def, win_plies, exact_dis, d4_frame);
+
                 return {min_pn, clamped_dn, best_move, out_cap, any_tt, best_is_def, win_plies};
             }
             if(pending){
@@ -949,12 +1283,27 @@ auto GeniusPastimeSolver::Impl::dfpn_or(int attacker, int depth, int max_ply, At
                 cands.push_back({ordering.pop(*this, *pending, attacker, defensive),min_pn,1u,false});
                 --*pending_n;
                 seed(cands.back());
-                if(Clock::now()>=deadline)stopped=true;
+                if (Clock::now() >= deadline) {
+                    dfpn_exit = detail::DfpnExit::Deadline;
+                    stopped = true;
+                }
                 continue;
             }
 
 
-            if (parallel_dfpn && dfpn_helper && parallel_dfpn->busy(child_keys[best_i])) {
+            uint64_t work = 0;
+            if (adaptive_dfpn()) {
+                const uint16_t pending_total = uint16_t(pending_sleep_count + pending_defense_count +
+                                                        pending_quiet_count + pending_att_dead_count);
+                uint16_t open_sib = pending_total;
+                for (unsigned i = 0; i < children.size(); ++i) open_sib += (c_pn[i] != 0 && c_dn[i] != 0);
+                const uint16_t total_sib = uint16_t(children.size()) + pending_total;
+                const auto selected = schedule_child(children, best_i, true, th_pn, clamped_dn < min_pn,
+                                                     remaining, open_sib, total_sib);
+                best_i = selected.index;
+                work = selected.work;
+                best_move = cands[best_i].move; best_is_def = cands[best_i].is_defense;
+            } else if (parallel_dfpn && dfpn_helper && parallel_dfpn->busy(child_keys[best_i])) {
                 // Only diversify among tied true DFPN minima. Virtual effort
                 // does not reprice a quiet group or alter recursion thresholds.
                 unsigned busy_best = parallel_dfpn->busy(child_keys[best_i]);
@@ -969,10 +1318,9 @@ auto GeniusPastimeSolver::Impl::dfpn_or(int attacker, int depth, int max_ply, At
 
             if (parallel_dfpn) ++stats->dfpn_shared_reservations;
             ParallelDfpn::Reservation reservation(parallel_dfpn, parallel_dfpn ? child_keys[best_i] : 0);
-            const uint32_t inflated = (second_pn >= INF_PN)
-                ? INF_PN
-                : uint32_t(std::min<uint64_t>(INF_PN, uint64_t(second_pn) + std::max<uint32_t>(1u, second_pn >> 2)));
-            const uint32_t child_th_pn = std::min(th_pn, inflated);
+            const uint32_t inflated = detail::DfpnWork::threshold(second_pn, INF_PN, work != 0);
+            const uint32_t child_th_pn = std::min(th_pn,
+                work ? std::max(inflated, c_pn[best_i] + 1) : inflated);
             const uint32_t child_th_dn = (th_dn >= INF_PN)
                 ? INF_PN
                 : uint32_t(std::min<uint64_t>(INF_PN, uint64_t(th_dn) - clamped_dn + c_dn[best_i]));
@@ -980,10 +1328,19 @@ auto GeniusPastimeSolver::Impl::dfpn_or(int attacker, int depth, int max_ply, At
             const int next_db = best_is_def ? after_defense(def_budget) : def_budget;
             move_touched = {};
             move_touched.set(best_move);
-            const bool track_local = (forced < 0 && !best_is_def && depth <= 6);
-            ScopedMove play(*this, best_move, attacker);
-            const auto child = dfpn_and(attacker, depth + 1, max_ply, mode, child_th_pn, child_th_dn,
-                                        next_db, best_is_def, (track_local || touched_out) ? &move_touched : nullptr);
+            const bool track_local = (forced < 0 && !best_is_def && depth <= 6 &&
+                                      !parallel_dfpn && !shared_vct_disproofs && mode != AttackMode::Full);
+            DfpnResult child;
+            {
+                const uint64_t before = stats->total_nodes;
+                DfpnSlice slice(*this, work);
+                ScopedMove play(*this, best_move, attacker);
+                child = dfpn_and(attacker, depth + 1, max_ply, mode, child_th_pn, child_th_dn,
+                                 next_db, best_is_def, (track_local || touched_out) ? &move_touched : nullptr);
+                if (adaptive_dfpn()) observe_dfpn_child(children[best_i], child, true, work, before, remaining);
+                if (dfpn_exit == detail::DfpnExit::Yield && work) ++stats->dfpn_yields;
+            }
+            if (stopped && !child.partial) break;
             if (touched_out) touched_out->add(move_touched);
             if (child.used_tt) any_tt = true;
             delta.replace(best_i,child.pn,child.dn,child.hit_depth_cap,c_pn,c_dn,c_cap);
@@ -992,7 +1349,8 @@ auto GeniusPastimeSolver::Impl::dfpn_or(int attacker, int depth, int max_ply, At
                 learn_vct_move_disproof(attacker, mode, best_move, move_touched, cur_root_threats);
             }
         }
-        return {1, 1, best_move, true, true, best_is_def};
+
+        return yield_dfpn(key, check, meta, remaining, last_pn, last_dn, best_move, best_is_def, d4_frame);
     }
 
 auto GeniusPastimeSolver::Impl::dfpn_and(int attacker, int depth, int max_ply, AttackMode mode,
@@ -1004,63 +1362,171 @@ auto GeniusPastimeSolver::Impl::dfpn_and(int attacker, int depth, int max_ply, A
         const int defender = 1 - attacker;
         const int remaining = max_ply - depth;
         const uint8_t meta = dfpn_meta(mode, false, def_budget, was_defense);
-        const uint64_t key = dfpn_key(hash, attacker, meta);
-        const uint32_t check = dfpn_check(hash2, attacker, meta);
+        DfpnAttempt attempt(*this);
+        const auto [key, check, d4_frame] = current_dfpn_key(attacker, meta);
 
+        if (adaptive_dfpn()) {
+            DfpnEntry cached;
+            if (dfpn_lookup(key, check, meta, remaining, cached, false, -1, -1, false, d4_frame) &&
+                (cached.pn == 0 || (cached.dn == 0 && (cached.flags & 4u))))
+                return {cached.pn, cached.dn, cached.best_move, (cached.flags & 1u) != 0,
+                        true, (cached.flags & 2u) != 0, cached.proved_plies};
+        }
         if (legal.first() < 0 || moves[defender][2].first() >= 0) {
             if (touched_out) touched_out->add(moves[defender][2]);
-            dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, false, false, 0, true);
+            dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, false, false, 0, true, d4_frame);
             return {INF_PN, 0, -1, false, false, false};
         }
         const auto& wins = moves[attacker][2];
         if (remaining < (wins.empty() ? 4 : 2)) {
-            dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, true);
+            dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, true, false, 0, false, d4_frame);
             return {INF_PN, 0, -1, true, false, false};
         }
 
         auto lease = dfpn_and_frames.borrow();
         auto& [children, ordered_replies, replies, priority, pending_forcing, pending_other,
                defender_threes, order_forcing, order_other] = lease.frame;
+        order_forcing.cursor = order_other.cursor = 0;
         replies = priority = {};
         int omitted_win_plies = 0;
         if (wins.multiple()) {
-            dfpn_store(key, check, meta, remaining, 0, INF_PN, -1, false, false, 2);
+            dfpn_store(key, check, meta, remaining, 0, INF_PN, -1, false, false, 2, false, d4_frame);
             return {0, INF_PN, -1, false, false, false, 2};
         }
+        const auto* plan_version = adaptive_dfpn() && ledger && mode == AttackMode::Full &&
+            wins.empty() && remaining >= 6 ? &ledger->shards[(support_key(attacker, mode) >> 17) & 63].plan_version : nullptr;
+        uint32_t plan_seen = plan_version ? plan_version->load(std::memory_order_acquire) : 0;
+        int n_forcing = 0, n_other = 0;
+        int best_es_cut = -1;
+
         if (!wins.empty()) {
             replies.set(wins.first());
             omitted_win_plies = 2;
         } else {
             if (const int df=double_fours[defender].first(); df>=0) {
                 ++stats->def_double_four_prunes;
-                dfpn_store(key, check, meta, remaining, INF_PN, 0, df, false, false, 0, true);
+                dfpn_store(key, check, meta, remaining, INF_PN, 0, df, false, false, 0, true, d4_frame);
                 return {INF_PN, 0, df, false, true, false};
             }
-            if (def_double_three_disproof(attacker)) {
-                dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, false, false, 0, true);
-                return {INF_PN, 0, -1, false, true, false};
-            }
-            if (horizon_free_pairing_disproof(attacker, false)) {
-                dfpn_store(key,check,meta,remaining,INF_PN,0,-1,false,false,0,true);
-                return {INF_PN,0,-1,false,true,false};
-            }
-            if (certify_no_win(attacker, remaining, /*attack_turn=*/false)) {
-                dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, true, false, 0, true);
-                return {INF_PN, 0, -1, true, false, false};
-            }
-            if (component_potential_analysis(attacker, remaining, /*attack_turn=*/false).no_win) {
-                dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, true, false, 0, true);
-                return {INF_PN, 0, -1, true, false, false};
-            }
-            if (has_window_refutation(attacker, remaining)) {
-                ++stats->window_cut_prunes;
-                dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, true, false, 0, true);
-                return {INF_PN, 0, -1, true, false, false};
-            }
-            if (remaining/2 == 3 && three_goal_verdict(attacker, false) >= PassThreeCut) {
-                ++stats->rank_three_prunes;
-                dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, true, false, 0, true);
-                return {INF_PN, 0, -1, true, false, false};
+            if (!expensive_work_available()) return {1, 1, -1, true, true, false};
+            if (adaptive_dfpn() && detail::dfpn_feature_enabled(detail::FeaturePrunerUtility)) {
+                // Tier 0: always-on O(1) horizon-free axioms.
+                if (live_windows[attacker] <= 0) {
+                    ++stats->unilateral_dead_prunes;
+                    dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, false, false, 0, true, d4_frame);
+                    return {INF_PN, 0, -1, false, true, false};
+                }
+                if (es_window_disproof(attacker, false)) {
+                    ++stats->es_horizon_free_prunes;
+                    dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, false, false, 0, true, d4_frame);
+                    return {INF_PN, 0, -1, false, true, false};
+                }
+                const int legal_n = legal.count();
+                const unsigned reg = detail::PrunerBandit::regime(false, remaining, legal_n);
+                auto run_pruner = [&](detail::PrunerId id, auto&& body) -> bool {
+                    bool sample = false;
+                    if (!pruner_bandit.should_run(reg, id, dfpn_urgent, sample)) {
+                        ++stats->pruner_skips;
+                        return false;
+                    }
+                    const auto t0 = sample ? Clock::now() : Clock::time_point{};
+                    const bool hit = body();
+                    uint32_t cost_10ns = 0;
+                    if (sample) {
+                        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t0).count();
+                        cost_10ns = uint32_t(std::max<int64_t>(4, ns / 10));
+                    }
+                    pruner_bandit.observe(reg, id, hit, false, remaining, legal_n, cost_10ns);
+                    return hit;
+                };
+
+                // Group A (horizon-free): sort applicable pruners by live utility.
+                std::array<std::pair<uint32_t, detail::PrunerId>, 3> hf_order;
+                int hf_count = 0;
+                if (moves[attacker][2].empty() && moves[attacker][1].empty() && !moves[defender][0].empty())
+                    hf_order[hf_count++] = {pruner_bandit.utility(reg, detail::PrunerId::DefDoubleThree),
+                                            detail::PrunerId::DefDoubleThree};
+                if (live_windows[attacker] <= 160 && legal_n <= 64)
+                    hf_order[hf_count++] = {pruner_bandit.utility(reg, detail::PrunerId::ComponentEs),
+                                            detail::PrunerId::ComponentEs};
+                if (live_windows[attacker] <= 20 && legal_n <= 36)
+                    hf_order[hf_count++] = {pruner_bandit.utility(reg, detail::PrunerId::HorizonPairing),
+                                            detail::PrunerId::HorizonPairing};
+                for (int i = 1; i < hf_count; ++i)
+                    for (int j = i; j > 0 && hf_order[j].first > hf_order[j - 1].first; --j)
+                        std::swap(hf_order[j], hf_order[j - 1]);
+                for (int i = 0; i < hf_count; ++i) {
+                    const auto id = hf_order[i].second;
+                    const bool hit = run_pruner(id, [&]() -> bool {
+                        if (id == detail::PrunerId::DefDoubleThree) return def_double_three_disproof(attacker);
+                        if (id == detail::PrunerId::ComponentEs) return component_es_horizon_free(attacker, false).no_win;
+                        return exact_pairing_disproof(attacker);
+                    });
+                    if (hit) {
+                        dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, false, false, 0, true, d4_frame);
+                        return {INF_PN, 0, -1, false, true, false};
+                    }
+                }
+
+                // Group B (horizon-bounded): cheap potential/window cut first, then utility-ordered heavy pruners.
+                if (certify_no_win(attacker, remaining, /*attack_turn=*/false)) {
+                    dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, true, false, 0, true, d4_frame);
+                    return {INF_PN, 0, -1, true, false, false};
+                }
+                if (has_window_refutation(attacker, remaining)) {
+                    ++stats->window_cut_prunes;
+                    dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, true, false, 0, true, d4_frame);
+                    return {INF_PN, 0, -1, true, false, false};
+                }
+                const int att_turns = remaining / 2;
+                const bool can_three = att_turns == 3 && eligible_windows(attacker, 0) <= ThreeGoalCapacity;
+                const bool can_cpot = att_turns == 3 || att_turns == 4;
+                const bool three_first = can_three && (!can_cpot ||
+                    pruner_bandit.utility(reg, detail::PrunerId::ThreeGoal) >=
+                    pruner_bandit.utility(reg, detail::PrunerId::ComponentPot));
+                auto try_three = [&]() -> bool {
+                    return can_three && run_pruner(detail::PrunerId::ThreeGoal, [&] {
+                        const bool h = three_goal_verdict(attacker, false) >= PassThreeCut;
+                        if (h) ++stats->rank_three_prunes;
+                        return h;
+                    });
+                };
+                auto try_cpot = [&]() -> bool {
+                    return can_cpot && run_pruner(detail::PrunerId::ComponentPot, [&] {
+                        return component_potential_analysis(attacker, remaining, /*attack_turn=*/false).no_win;
+                    });
+                };
+                if (three_first ? (try_three() || try_cpot()) : (try_cpot() || try_three())) {
+                    dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, true, false, 0, true, d4_frame);
+                    return {INF_PN, 0, -1, true, false, false};
+                }
+            } else {
+                if (def_double_three_disproof(attacker)) {
+                    dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, false, false, 0, true, d4_frame);
+                    return {INF_PN, 0, -1, false, true, false};
+                }
+                if (horizon_free_pairing_disproof(attacker, false)) {
+                    dfpn_store(key,check,meta,remaining,INF_PN,0,-1,false,false,0,true,d4_frame);
+                    return {INF_PN,0,-1,false,true,false};
+                }
+                if (certify_no_win(attacker, remaining, /*attack_turn=*/false)) {
+                    dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, true, false, 0, true, d4_frame);
+                    return {INF_PN, 0, -1, true, false, false};
+                }
+                if (component_potential_analysis(attacker, remaining, /*attack_turn=*/false).no_win) {
+                    dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, true, false, 0, true, d4_frame);
+                    return {INF_PN, 0, -1, true, false, false};
+                }
+                if (has_window_refutation(attacker, remaining)) {
+                    ++stats->window_cut_prunes;
+                    dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, true, false, 0, true, d4_frame);
+                    return {INF_PN, 0, -1, true, false, false};
+                }
+                if (remaining/2 == 3 && three_goal_verdict(attacker, false) >= PassThreeCut) {
+                    ++stats->rank_three_prunes;
+                    dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, true, false, 0, true, d4_frame);
+                    return {INF_PN, 0, -1, true, false, false};
+                }
             }
             const auto threat = forks(attacker, moves[attacker][1]);
             if (threat.first_fork >= 0) {
@@ -1068,7 +1534,7 @@ auto GeniusPastimeSolver::Impl::dfpn_and(int attacker, int depth, int max_ply, A
                 replies.add(moves[defender][1]);
                 omitted_win_plies = 4;
                 if (replies.empty()) {
-                    dfpn_store(key, check, meta, remaining, 0, INF_PN, -1, false, false, 4);
+                    dfpn_store(key, check, meta, remaining, 0, INF_PN, -1, false, false, 4, false, d4_frame);
                     return {0, INF_PN, -1, false, false, false, 4};
                 }
             } else if (const auto plan = mode == AttackMode::Full || mode == AttackMode::Hidden
@@ -1079,7 +1545,7 @@ auto GeniusPastimeSolver::Impl::dfpn_and(int attacker, int depth, int max_ply, A
                 if (touched_out) touched_out->add(legal);
                 omitted_win_plies=1+plan->proof->depth;
                 if (replies.empty()) {
-                    dfpn_store(key,check,meta,remaining,0,INF_PN,-1,false,false,omitted_win_plies);
+                    dfpn_store(key,check,meta,remaining,0,INF_PN,-1,false,false,omitted_win_plies,false,d4_frame);
                     return {0,INF_PN,-1,false,false,false,omitted_win_plies};
                 }
             } else if (mode == AttackMode::Full) {
@@ -1158,11 +1624,8 @@ auto GeniusPastimeSolver::Impl::dfpn_and(int attacker, int depth, int max_ply, A
 
         if(mode==AttackMode::Full && replies.first()>=0 && !replies.multiple())
             return dfpn_unary(attacker,depth,max_ply,mode,th_pn,th_dn,def_budget,
-                              key,check,meta,replies.first(),false,omitted_win_plies,touched_out);
+                              key,check,meta,replies.first(),false,omitted_win_plies,touched_out,d4_frame);
         pending_forcing = pending_other = defender_threes = {};
-        order_forcing.cursor = order_other.cursor = 0;
-        int n_forcing=0, n_other=0;
-        int best_es_cut = -1;
         if(mode==AttackMode::Full && replies.count()>24){
             auto hot=moves[attacker][1];
             defender_threes = fast_three_candidates(defender);
@@ -1188,7 +1651,7 @@ auto GeniusPastimeSolver::Impl::dfpn_and(int attacker, int depth, int max_ply, A
         ordered_replies = dfpn_ordered(replies, defender, true);
         if (!priority.empty())
             std::stable_partition(ordered_replies.begin(), ordered_replies.end(), [&](int m) { return priority.has(m); });
-        children.clear();
+
         DfpnColumn<&DfpnChildState::pn> c_pn{children};
         DfpnColumn<&DfpnChildState::dn> c_dn{children};
         DfpnColumn<&DfpnChildState::cap> c_cap{children};
@@ -1202,43 +1665,91 @@ auto GeniusPastimeSolver::Impl::dfpn_and(int attacker, int depth, int max_ply, A
         const uint64_t reply_seed=dfpn_key(hash,attacker,child_meta);
         const auto reply_check_seed=dfpn_check(hash2,attacker,child_meta);
         auto seed=[&](int reply){
-            const auto child_key = reply_seed ^ placement_keys[reply][defender];
-            const auto child_check=reply_check_seed ^ placement_keys2[reply][defender];
+            const auto [child_key, child_check, child_frame] = d4_active
+                ? child_dfpn_key(reply, defender, attacker, child_meta)
+                : DfpnKeyInfo{reply_seed ^ placement_keys[reply][defender],
+                              reply_check_seed ^ placement_keys2[reply][defender], 0};
             DfpnEntry cached;
-            if (dfpn_lookup(child_key, child_check, child_meta, remaining - 1, cached, false, reply, defender)) {
-                children.push_back({child_key,child_check,cached.pn,cached.dn,cached.proved_plies,uint8_t(cached.flags&1),child_meta});
+            if (dfpn_lookup(child_key, child_check, child_meta, remaining - 1, cached, false, reply, defender, false, child_frame)) {
+                DfpnChildState st{child_key,child_check,cached.pn,cached.dn,cached.proved_plies,uint8_t(cached.flags&1),child_meta};
+                st.frame = child_frame;
+                children.push_back(st);
                 any_tt |= cached.dn == 0;
             } else {
                 const bool sharp_refute = moves[defender][1].has(reply) || reply == best_es_cut ||
                     (moves[attacker][1].empty() && defender_threes.has(reply));
                 const uint32_t init_dn = sharp_refute ? 1u : (mode==AttackMode::Full && !moves[attacker][0].has(reply) ? 3u : 2u);
-                children.push_back({child_key,child_check,1,init_dn,0,0,child_meta});
+                DfpnChildState st{child_key,child_check,1,init_dn,0,0,child_meta};
+                st.frame = child_frame;
+                children.push_back(st);
             }
             delta.sync_append(c_dn,c_pn,c_cap);
         };
-        for(int r:ordered_replies)seed(r);
+
+            children.clear();
+            for (int r : ordered_replies) seed(r);
+
         int best_reply=ordered_replies.empty()?legal.first():ordered_replies.front();
         int retroactive_attempts=0;
+        auto apply_plan = [&](const Moves& support, const Proof& proof) {
+            if (touched_out) touched_out->add(legal);
+            auto shrink = [&](Moves& bucket, int& count) {
+                const int before = count;
+                bucket.intersect(support);
+                count = bucket.count();
+                return before - count;
+            };
+            uint64_t pruned = shrink(pending_forcing, n_forcing) + shrink(pending_other, n_other);
+            for (size_t i = 0; i < ordered_replies.size(); ++i) {
+                if (c_pn[i] && !support.has(ordered_replies[i])) {
+                    delta.replace(unsigned(i), INF_PN, 0, false, c_dn, c_pn, c_cap);
+                    c_depth[i] = proof->depth;
+                    ++pruned;
+                }
+            }
+            omitted_win_plies = 1 + proof->depth;
+            if (pruned) {
+                ++stats->retroactive_support_hits;
+                stats->retroactive_replies_pruned += pruned;
+            }
+        };
 
         uint64_t revision_seen=UINT64_MAX;
+        uint64_t next_refresh = stats->total_nodes + 96;
+        uint32_t last_pn = 1, last_dn = 1;
         while (!stopped) {
             // Cache a stamp taken *before* a scan: publication concurrent
             // with the scan invalidates our next iteration, never forgotten.
             uint64_t revision=revision_seen;
             if(parallel_dfpn)
                 revision=parallel_dfpn->terminal_revision[remaining-1].load(std::memory_order_acquire);
-            if (parallel_dfpn && revision!=revision_seen) {
+
+            if (adaptive_dfpn() && (revision != revision_seen || stats->total_nodes >= next_refresh)) {
+                revision_seen = revision;
+                const bool terminal_only = stats->total_nodes < next_refresh;
+                if (!terminal_only) next_refresh = stats->total_nodes + 96;
+                refresh_dfpn_children<false>(children, remaining - 1, defender,
+                    [&](size_t i) { return ordered_replies[i]; }, delta, any_tt, terminal_only);
+            } else if (parallel_dfpn && revision!=revision_seen) {
                 revision_seen=revision;
                 for (size_t i = 0; i < child_keys.size(); ++i) {
                     if (c_pn[i] == 0 || c_dn[i] == 0 ||
                         !parallel_dfpn->possibly_cached(child_keys[i], true)) continue;
                     DfpnEntry e;
-                    if (dfpn_lookup(child_keys[i], child_checks[i], child_metas[i], remaining - 1, e,true,ordered_replies[i],defender) &&
+                    if (dfpn_lookup(child_keys[i], child_checks[i], child_metas[i], remaining - 1, e,true,ordered_replies[i],defender,false,children[i].frame) &&
                         (e.pn == 0 || e.dn == 0)) {
                         delta.replace(i,e.dn,e.pn,(e.flags & 1u)!=0,c_dn,c_pn,c_cap);
                         c_depth[i] = e.proved_plies;
                         any_tt |= e.dn == 0;
                     }
+                }
+            }
+            if (plan_version && !omitted_win_plies) {
+                const auto version = plan_version->load(std::memory_order_acquire);
+                if (version != plan_seen) {
+                    plan_seen = version;
+                    if (const auto plan = support_plan(attacker, remaining, mode))
+                        apply_plan(plan->replies, plan->proof);
                 }
             }
             const auto cached_sum = delta.summary(c_dn,c_pn);
@@ -1259,6 +1770,7 @@ auto GeniusPastimeSolver::Impl::dfpn_and(int attacker, int depth, int max_ply, A
             const uint32_t clamped_pn = uint32_t(std::min<uint64_t>(INF_PN, sum_pn));
             best_reply = pending?pending->first():ordered_replies[best_i];
 
+            last_pn = clamped_pn; last_dn = min_dn;
             if (clamped_pn == 0 || min_dn == 0 || clamped_pn >= th_pn || min_dn >= th_dn) {
                 int win_plies = 0;
                 if (clamped_pn == 0) {
@@ -1268,7 +1780,8 @@ auto GeniusPastimeSolver::Impl::dfpn_and(int attacker, int depth, int max_ply, A
                 }
                 const bool exact_dis = (mode == AttackMode::Full && min_dn == 0);
                 const bool out_cap = exact_dis || ((min_dn == 0) ? (c_cap[best_i] != 0) : any_cap);
-                dfpn_store(key, check, meta, remaining, clamped_pn, min_dn, best_reply, out_cap, false, win_plies, exact_dis);
+                dfpn_store(key, check, meta, remaining, clamped_pn, min_dn, best_reply, out_cap, false, win_plies, exact_dis, d4_frame);
+
                 return {clamped_pn, min_dn, best_reply, out_cap, any_tt, false, win_plies};
             }
             if(pending){
@@ -1278,12 +1791,26 @@ auto GeniusPastimeSolver::Impl::dfpn_and(int attacker, int depth, int max_ply, A
 
                 ordered_replies.push_back(m);
                 seed(m);
-                if(Clock::now()>=deadline)stopped=true;
+                if (Clock::now() >= deadline) {
+                    dfpn_exit = detail::DfpnExit::Deadline;
+                    stopped = true;
+                }
                 continue;
             }
 
 
-            if (parallel_dfpn && dfpn_helper && parallel_dfpn->busy(child_keys[best_i])) {
+            uint64_t work = 0;
+            if (adaptive_dfpn()) {
+                const uint16_t pending_total = uint16_t(n_forcing + n_other);
+                uint16_t open_sib = pending_total;
+                for (unsigned i = 0; i < children.size(); ++i) open_sib += (c_pn[i] != 0 && c_dn[i] != 0);
+                const uint16_t total_sib = uint16_t(children.size()) + pending_total;
+                const auto selected = schedule_child(children, best_i, false, th_dn, clamped_pn < min_dn * 2ull,
+                                                     remaining, open_sib, total_sib);
+                best_i = selected.index;
+                work = selected.work;
+                best_reply = ordered_replies[best_i];
+            } else if (parallel_dfpn && dfpn_helper && parallel_dfpn->busy(child_keys[best_i])) {
                 // Only diversify among tied true DFPN minima. Virtual effort
                 // does not reprice a quiet group or alter recursion thresholds.
                 unsigned busy_best = parallel_dfpn->busy(child_keys[best_i]);
@@ -1298,10 +1825,9 @@ auto GeniusPastimeSolver::Impl::dfpn_and(int attacker, int depth, int max_ply, A
 
             if (parallel_dfpn) ++stats->dfpn_shared_reservations;
             ParallelDfpn::Reservation reservation(parallel_dfpn, parallel_dfpn ? child_keys[best_i] : 0);
-            const uint32_t inflated = (second_dn >= INF_PN)
-                ? INF_PN
-                : uint32_t(std::min<uint64_t>(INF_PN, uint64_t(second_dn) + std::max<uint32_t>(1u, second_dn >> 2)));
-            const uint32_t child_th_dn = std::min(th_dn, inflated);
+            const uint32_t inflated = detail::DfpnWork::threshold(second_dn, INF_PN, work != 0);
+            const uint32_t child_th_dn = std::min(th_dn,
+                work ? std::max(inflated, c_dn[best_i] + 1) : inflated);
             const uint32_t child_th_pn = (th_pn >= INF_PN)
                 ? INF_PN
                 : uint32_t(std::min<uint64_t>(INF_PN, uint64_t(th_pn) - clamped_pn + c_pn[best_i]));
@@ -1312,8 +1838,12 @@ auto GeniusPastimeSolver::Impl::dfpn_and(int attacker, int depth, int max_ply, A
                 !omitted_win_plies && n_forcing+n_other+int(ordered_replies.size())>=7 &&
                 !moves[defender][1].has(best_reply) && !fast_three_candidates(defender).has(best_reply);
             {
+                const uint64_t before = stats->total_nodes;
+                DfpnSlice slice(*this, work);
                 ScopedMove block(*this, best_reply, defender);
                 child=dfpn_or(attacker,depth+1,max_ply,mode,child_th_pn,child_th_dn,def_budget,touched_out);
+                if (adaptive_dfpn()) observe_dfpn_child(children[best_i], child, false, work, before, remaining);
+                if (dfpn_exit == detail::DfpnExit::Yield && work) ++stats->dfpn_yields;
                 if (mode==AttackMode::Full && wins.empty() && quiet_reply && retroactive_attempts < 2 && !omitted_win_plies &&
                     !child.pn && child.proved_plies>=3 && !stopped &&
                     n_forcing+n_other+int(ordered_replies.size())>=7 &&
@@ -1330,6 +1860,7 @@ auto GeniusPastimeSolver::Impl::dfpn_and(int attacker, int depth, int max_ply, A
                         (parallel_dfpn && parallel_dfpn->finished.load(std::memory_order_relaxed));
                 }
             }
+            if (stopped && !child.partial) break;
             if (child.used_tt) any_tt = true;
             delta.replace(best_i,child.dn,child.pn,child.hit_depth_cap,c_dn,c_pn,c_cap);
             c_depth[best_i]=child.proved_plies;
@@ -1342,31 +1873,16 @@ auto GeniusPastimeSolver::Impl::dfpn_and(int attacker, int depth, int max_ply, A
                             proof=existing->proof;
                         } else proof.reset();
                     }
-                    if (proof) {
-                        if (touched_out) touched_out->add(legal);
-                        auto shrink=[&](Moves& bucket,int& count) {
-                            const int before=count;
-                            bucket.intersect(support);
-                            count=bucket.count();
-                            return before-count;
-                        };
-                        uint64_t pruned=shrink(pending_forcing,n_forcing)+shrink(pending_other,n_other);
-                        for (size_t i=0;i<ordered_replies.size();++i)
-                            if (c_pn[i] && !support.has(ordered_replies[i])) {
-                                delta.replace(unsigned(i),INF_PN,0,false,c_dn,c_pn,c_cap);
-                                c_depth[i]=proof->depth;
-                                ++pruned;
-                            }
-                        omitted_win_plies=1+proof->depth;
-                        if (pruned) { ++stats->retroactive_support_hits; stats->retroactive_replies_pruned+=pruned; }
-                    }
+                    if (proof) apply_plan(support, proof);
                 }
             }
         }
-        return {1, 1, best_reply, true, true, false};
+
+        return yield_dfpn(key, check, meta, remaining, last_pn, last_dn, best_reply, false, d4_frame);
     }
 
-auto GeniusPastimeSolver::Impl::extract_dfpn_proof(int attacker, int depth, int max_ply, AttackMode mode, int def_budget) -> Proof {
+auto GeniusPastimeSolver::Impl::extract_dfpn_proof(int attacker, int depth, int max_ply, AttackMode mode,
+        int def_budget, bool parallel_certify) -> Proof {
         if (depth >= max_ply || (mode == AttackMode::Full && !tick(depth))) return {};
         const int win5 = moves[attacker][2].first();
         if (win5 >= 0) return make_proof(win5, 1, "five");
@@ -1381,19 +1897,93 @@ auto GeniusPastimeSolver::Impl::extract_dfpn_proof(int attacker, int depth, int 
             }
         }
         const uint8_t meta = dfpn_meta(mode, true, def_budget, false);
+        const auto [key, check, d4_frame] = current_dfpn_key(attacker, meta);
+        if (auto verified = cached_certificate(key, check, meta, max_ply - depth, {}, d4_frame)) return verified;
         DfpnEntry entry;
-        if (!dfpn_witness(dfpn_key(hash, attacker, meta), dfpn_check(hash2,attacker,meta), meta, max_ply - depth, entry) ||
+        if (!dfpn_witness(key, check, meta, max_ply - depth, entry, d4_frame) ||
             entry.pn != 0 || entry.best_move < 0 || !legal.has(entry.best_move)) {
             return {};
         }
         const int m = entry.best_move;
         const bool used_def = (entry.flags & 2u) != 0;
         const int next_db = used_def ? after_defense(def_budget) : def_budget;
-        ScopedMove play(*this, m, attacker);
-        auto def = defend_with(attacker, max_ply - depth - 1, mode, [&](int) {
-            return extract_dfpn_proof(attacker, depth + 2, max_ply, mode, next_db);
-        }, nullptr, used_def, used_def, mode == AttackMode::Full);
-        return def ? combine(m, std::move(*def)) : Proof{};
+        std::optional<Defense> def;
+        {
+            ScopedMove play(*this, m, attacker);
+            const auto defend = [&](const PrefetchReplies* prefetch) {
+                return defend_with(attacker, max_ply - depth - 1, mode, [&](int) {
+                    return extract_dfpn_proof(attacker, depth + 2, max_ply, mode, next_db);
+                }, nullptr, used_def, used_def, mode == AttackMode::Full, prefetch);
+            };
+            if (parallel_certify && ledger && ledger->reuse_verified) {
+                struct CertificateJobs {
+                    Impl& board;
+                    std::array<SolverTelemetry, 2> telemetry;
+                    std::array<std::future<void>, 2> jobs;
+                    std::array<bool, 2> verified{};
+                    uint64_t reserved = 0;
+                    ~CertificateJobs() {
+                        for (auto& task : jobs) if (task.valid()) task.wait();
+                        board.phase_node_limit += reserved;
+                        for (unsigned i = 0; i < jobs.size(); ++i) {
+                            board.stats->total_nodes += telemetry[i].total_nodes;
+                            board.stats->place_count += telemetry[i].place_count;
+                            board.stats->undo_count += telemetry[i].undo_count;
+                            board.stats->max_depth_reached = std::max(board.stats->max_depth_reached,
+                                                                       telemetry[i].max_depth_reached);
+                            board.stats->dfpn_parallel_certificates += verified[i];
+                        }
+                    }
+                } async{*this, {}, {}};
+                const PrefetchReplies prefetch = [&](std::span<const int> replies) {
+                    const auto now = Clock::now();
+                    if (now + std::chrono::milliseconds(4) >= deadline ||
+                        stats->total_nodes + 1024 >= phase_node_limit) return;
+                    const auto cutoff = std::min(deadline - std::chrono::milliseconds(1),
+                                                 now + std::chrono::microseconds(1250));
+                    constexpr uint64_t slice = 96;
+                    const bool reuse_ws = detail::dfpn_feature_enabled(detail::FeatureWorkspaceReuse);
+                    for (unsigned i = 0; i < async.jobs.size(); ++i) {
+                        const int reply = replies[i + 1];
+                        std::future<void> task;
+                        if (reuse_ws) {
+                            task = dfpn_workers<Impl>().submit_with_workspace(size, async.telemetry[i], [&](Impl& b) {
+                                b.sync_from(*this, async.telemetry[i], nullptr);
+                                b.shared_certificate_table = this;
+                                b.deadline = cutoff;
+                                b.phase_node_limit = b.total_node_budget = slice;
+                                return [&, i, reply](Impl& board) {
+                                    ScopedMove play(board, reply, 1 - attacker);
+                                    async.verified[i] = bool(board.extract_dfpn_proof(attacker, depth + 2, max_ply,
+                                                                                      mode, next_db));
+                                };
+                            });
+                        } else {
+                            task = dfpn_workers<Impl>().submit_prepared([&, i, reply] {
+                                auto b = parallel_clone(async.telemetry[i], nullptr);
+                                b->shared_certificate_table = this;
+                                b->deadline = cutoff;
+                                b->phase_node_limit = b->total_node_budget = slice;
+                                return [&, b = std::move(b), i, reply] {
+                                    ScopedMove play(*b, reply, 1 - attacker);
+                                    async.verified[i] = bool(b->extract_dfpn_proof(attacker, depth + 2, max_ply,
+                                                                                    mode, next_db));
+                                };
+                            });
+                        }
+                        if (!task.valid()) break;
+                        async.jobs[i] = std::move(task);
+                        async.reserved += slice;
+                        phase_node_limit -= slice;
+                    }
+                };
+                def = defend(&prefetch);
+            } else def = defend(nullptr);
+        }
+        if (!def) return {};
+        auto proof = combine(m, std::move(*def));
+        if (ledger && ledger->reuse_verified && !stopped) cached_certificate(key, check, meta, max_ply - depth, proof, d4_frame);
+        return proof;
     }
 
 auto GeniusPastimeSolver::Impl::run_dfpn(int attacker, int max_ply, AttackMode mode, int def_budget, bool bump_epoch,
@@ -1402,6 +1992,7 @@ auto GeniusPastimeSolver::Impl::run_dfpn(int attacker, int max_ply, AttackMode m
         ensure_dfpn_table();
         if (bump_epoch) next_dfpn_epoch();
         stopped = false;
+        dfpn_exit = detail::DfpnExit::Continue;
         const auto res = dfpn_or(attacker, 0, max_ply, mode, INF_PN, INF_PN, def_budget);
         if (root_exact_disproof && mode == AttackMode::Full && max_ply == legal.count())
             *root_exact_disproof = res.pn == INF_PN && res.dn == 0 && !stopped && Clock::now() < deadline;
@@ -1433,17 +2024,102 @@ auto GeniusPastimeSolver::Impl::run_dfpn(int attacker, int max_ply, AttackMode m
         return {};
     }
 
-auto GeniusPastimeSolver::Impl::run_full_dfpn_parallel(int attacker, int max_ply, int count, bool* root_exact_disproof) -> Proof {
+auto GeniusPastimeSolver::Impl::canonical_board() const -> std::pair<std::array<Moves, 2>, uint8_t> {
+    auto best = occupied;
+    uint8_t selected = 0;
+    for (uint8_t frame = 1; frame < 8; ++frame) {
+        std::array<Moves, 2> candidate;
+        for (int player : {0, 1}) {
+            auto stones = occupied[player];
+            for (int m; (m = stones.pop()) >= 0;)
+                candidate[player].set(transform_move(m, frame));
+        }
+        if (std::tie(candidate[0].words, candidate[1].words) < std::tie(best[0].words, best[1].words)) {
+            best = candidate;
+            selected = frame;
+        }
+    }
+    return {best, selected};
+}
+
+auto GeniusPastimeSolver::Impl::transform_certificate(const Proof& proof, int from, int to) const -> Proof {
+    const int inverse = !(to & 1) ? to : 1 | ((to & 2) << 1) | ((to & 4) >> 1);
+    const auto transform = [&](int m) {
+        return m < 0 ? m : transform_move(transform_move(m, from), inverse);
+    };
+    std::unordered_map<const ProofNode*, Proof> copies;
+    const auto visit = [&](auto& recurse, const Proof& src) -> Proof {
+        if (!src) return {};
+        if (const auto existing = copies.find(src.get()); existing != copies.end()) return existing->second;
+        auto dst = make_proof(transform(src->my_move), src->depth, src->tag.c_str());
+        dst->default_killer_move = transform(src->default_killer_move);
+        dst->subtree_nodes = src->subtree_nodes;
+        dst->aliases = src->aliases;
+        for (auto& alias : dst->aliases) alias.move = uint16_t(transform(alias.move));
+        dst->responses.reserve(src->responses.size());
+        for (const auto& [m, child] : src->responses)
+            dst->responses.emplace_back(transform(m), recurse(recurse, child));
+        copies.emplace(src.get(), dst);
+        return dst;
+    };
+    return visit(visit, proof);
+}
+
+auto GeniusPastimeSolver::Impl::find_root_certificate(int player, int remaining, int free) const -> Proof {
+    if (!cold_root) return {};
+    const auto& certs = cold_root->root_certificates;
+    const auto eligible = [&](const RootCertificate& entry) {
+        return entry.proof && entry.free == free && entry.player == player && entry.proof->depth <= remaining;
+    };
+    if (std::none_of(certs.begin(), certs.end(), eligible)) return {};
+    const auto [canonical, frame] = canonical_board();
+    for (const auto& entry : certs) {
+        if (eligible(entry) && entry.canonical == canonical)
+            return transform_certificate(entry.proof, entry.frame, frame);
+    }
+    return {};
+}
+
+void GeniusPastimeSolver::Impl::remember_root_certificate(int player, int free, const Proof& proof) {
+    if (!proof || proof->subtree_nodes > MaxStoredProofNodes) return;
+    const auto [canonical, frame] = canonical_board();
+    auto& c = cold();
+    c.root_certificates[c.next_root_certificate++ % c.root_certificates.size()] =
+        RootCertificate{canonical, transform_certificate(proof, 0, 0), uint16_t(free), frame, uint8_t(player)};
+}
+
+auto GeniusPastimeSolver::Impl::run_full_dfpn_parallel(int attacker, int max_ply, int count,
+        bool* root_exact_disproof, bool allow_adaptive) -> Proof {
         if (root_exact_disproof) *root_exact_disproof = false;
         if (stats->total_nodes >= phase_node_limit || Clock::now() >= deadline) return {};
-        if (count < 2 || deadline - Clock::now() < std::chrono::milliseconds(5))
+        const auto remaining_time = deadline - Clock::now();
+        const bool adaptive = allow_adaptive && dfpn_adaptive_config() && remaining_time >= MinAdaptiveSearchTime;
+        const bool persistent = adaptive || dfpn_pool_only_config();
+        const bool reuse_ws = persistent && detail::dfpn_feature_enabled(detail::FeatureWorkspaceReuse);
+        struct ClearD4 {
+            Impl& b;
+            ~ClearD4() { b.d4_active = false; }
+        } clear_d4{*this};
+        d4_active = adaptive && should_enable_d4();
+        if (d4_active) recompute_d4_hashes();
+        if (adaptive && phase_node_limit - stats->total_nodes < 8192) count = std::min(count, 2);
+        if (count < 2 || remaining_time < std::chrono::milliseconds(5))
             return run_dfpn(attacker, max_ply, AttackMode::Full, 0, false, root_exact_disproof);
         ensure_dfpn_table();
         // Move the vector without copying its slots. Board snapshots then
         // inherit only per-worker state, not independent full-sized PN tables.
         std::vector<DfpnEntry> shared_table;
+        if (ledger) ledger->reuse_verified = adaptive;
         auto context = std::make_unique<ParallelDfpn>(
-            shared_table, dfpn_identities, phase_node_limit - stats->total_nodes, dfpn_slot_mask + 1);
+            shared_table, dfpn_identities, phase_node_limit - stats->total_nodes, dfpn_slot_mask + 1,
+            adaptive, unsigned(count));
+        // Give parallel optional probes a shared CPU allowance between
+        // the serial allowance and independent full per-worker budgets.
+        const auto probe_shares = adaptive ? (count + 1) / 2 : 1;
+        context->probe_nodes.store(full_probe_nodes * probe_shares, std::memory_order_relaxed);
+        context->probe_ns.store(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    full_probe_time * probe_shares).count(),
+                                std::memory_order_relaxed);
         struct Worker {
             SolverTelemetry telemetry;
             std::unique_ptr<Impl> board;
@@ -1451,10 +2127,17 @@ auto GeniusPastimeSolver::Impl::run_full_dfpn_parallel(int attacker, int max_ply
         };
         std::vector<Worker> workers(size_t(count - 1));
         std::vector<std::jthread> threads;
-        threads.reserve(workers.size());
+        std::vector<std::future<void>> tasks;
+        threads.reserve(persistent ? 0 : workers.size());
+        tasks.reserve(persistent ? workers.size() : 0);
+        auto join = [&] {
+            threads.clear();
+            for (auto& task : tasks) task.get();
+            tasks.clear();
+        };
         auto close = [&]() {
             context->finished.store(true, std::memory_order_relaxed);
-            threads.clear();
+            join();
             dfpn_table.swap(shared_table);
             parallel_dfpn = nullptr;
         };
@@ -1462,7 +2145,20 @@ auto GeniusPastimeSolver::Impl::run_full_dfpn_parallel(int attacker, int max_ply
         std::atomic<bool> raw_disproof{false};
         const auto search = [=, &raw_win, &raw_disproof](Impl& b) {
             if (Clock::now() < b.deadline) {
-                const auto result = b.dfpn_or(attacker, 0, max_ply, AttackMode::Full, INF_PN, INF_PN);
+                struct UnwindPath {
+                    Impl& board;
+                    ~UnwindPath() {
+                        if (board.marginal_drba_enabled())
+                            board.dfpn_survival.flush_all(board.parallel_dfpn->shared_survival);
+                    }
+                } unwind{b};
+                b.dfpn_exit = detail::DfpnExit::Continue;
+                b.dfpn_slice_end = UINT64_MAX;
+                DfpnResult result{};
+                result = b.dfpn_or(attacker, 0, max_ply, AttackMode::Full, INF_PN, INF_PN);
+                if (adaptive) b.stats->dfpn_returned_credit += b.dfpn_credit;
+                b.parallel_dfpn->return_nodes(b.dfpn_credit);
+                b.dfpn_credit = 0;
                 if (result.pn == 0) raw_win.store(true,std::memory_order_relaxed);
                 const bool proved_no_win = result.pn == INF_PN && result.dn == 0 &&
                     !b.stopped && Clock::now() < b.deadline;
@@ -1471,33 +2167,80 @@ auto GeniusPastimeSolver::Impl::run_full_dfpn_parallel(int attacker, int max_ply
                     b.parallel_dfpn->finished.store(true, std::memory_order_relaxed);
             }
         };
+        const auto setup_started = Clock::now();
+        search_start = setup_started;
+        search_budget_time = deadline > setup_started ? (deadline - setup_started) : Clock::duration::zero();
+        dfpn_progress = 0;
         // Put potentially throwing setup before taking ownership of the table.
         shared_table.swap(dfpn_table);
         try {
             stopped = false;
-            for (auto& worker : workers) {
-                worker.board = parallel_clone(worker.telemetry,*context);
-            }
+            if (!persistent)
+                for (auto& worker : workers) worker.board = parallel_clone(worker.telemetry, context.get());
             parallel_dfpn = context.get();
             dfpn_credit=0;
-            for (auto& worker : workers) {
-                threads.emplace_back([&worker, &search, &context] {
-                    try { search(*worker.board); }
-                    catch (...) {
-                        worker.error = std::current_exception();
-                        context->finished.store(true, std::memory_order_relaxed);
-                    }
-                });
+            dfpn_attempt_sequence = 0;
+            if (adaptive) {
+                reset_forecasts();
+                if (context->marginal_drba) dfpn_survival.load_prior(context->survival_baseline);
+                else dfpn_survival = {};
+                pruner_bandit.decay();
             }
+            for (auto& worker : workers) {
+                if (reuse_ws) {
+                    if (context->finished.load(std::memory_order_relaxed) || Clock::now() >= deadline) break;
+                    auto task = dfpn_workers<Impl>().submit_with_workspace(size, worker.telemetry, [&](Impl& board) {
+                        board.sync_from(*this, worker.telemetry, context.get());
+                        return [&worker, &search, &context](Impl& ws) {
+                            try {
+                                search(ws);
+                            } catch (...) {
+                                worker.error = std::current_exception();
+                                context->finished.store(true, std::memory_order_relaxed);
+                            }
+                        };
+                    });
+                    if (task.valid()) tasks.emplace_back(std::move(task));
+                } else {
+                    auto job = [&worker, &search, &context, persistent] {
+                        try {
+                            auto& board = *worker.board;
+                            if (persistent) {
+                                const decltype(board.dfpn_or_frames)::Reuse or_scratch(board.dfpn_or_frames);
+                                const decltype(board.dfpn_and_frames)::Reuse and_scratch(board.dfpn_and_frames);
+                                search(board);
+                            } else search(board);
+                        } catch (...) {
+                            worker.error = std::current_exception();
+                            context->finished.store(true, std::memory_order_relaxed);
+                        }
+                    };
+                    if (persistent) {
+                        if (context->finished.load(std::memory_order_relaxed) || Clock::now() >= deadline) break;
+                        auto task = dfpn_workers<Impl>().submit_prepared([&] {
+                            auto& scratch = dfpn_window_scratch[&worker - workers.data()];
+                            worker.board = parallel_clone(worker.telemetry, context.get(), std::move(scratch));
+                            return job;
+                        });
+                        if (task.valid()) tasks.emplace_back(std::move(task));
+                    } else threads.emplace_back(job);
+                }
+            }
+            stats->parallel_setup_us += uint64_t(
+                std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - setup_started).count());
             search(*this);
             // Do not cancel still-active helpers if our own result is unknown.
-            threads.clear();
+            join();
         } catch (...) {
             close();
             throw;
         }
         close();
+        if (context->marginal_drba)
+            detail::SharedSurvivalPrior::instance().merge_from(context->shared_survival, context->survival_baseline);
         for (const auto& worker : workers) {
+            if (persistent && !reuse_ws && worker.board)
+                dfpn_window_scratch[&worker - workers.data()] = std::move(worker.board->windows.state);
             if (worker.error) std::rethrow_exception(worker.error);
             const auto& ts = worker.telemetry;
             stats->max_depth_reached = std::max(stats->max_depth_reached, ts.max_depth_reached);
@@ -1523,6 +2266,12 @@ auto GeniusPastimeSolver::Impl::run_full_dfpn_parallel(int attacker, int max_ply
             stats->dfpn_shared_hits += ts.dfpn_shared_hits;
             stats->dfpn_shared_writes += ts.dfpn_shared_writes;
             stats->dfpn_shared_reservations += ts.dfpn_shared_reservations;
+            stats->dfpn_shared_refreshes += ts.dfpn_shared_refreshes;
+            stats->dfpn_yields += ts.dfpn_yields;
+            stats->dfpn_forced_steps += ts.dfpn_forced_steps;
+            stats->dfpn_speculations += ts.dfpn_speculations;
+            stats->dfpn_returned_credit += ts.dfpn_returned_credit;
+            stats->dfpn_probe_skips += ts.dfpn_probe_skips;
             stats->dfpn_nodes += ts.dfpn_nodes;
             stats->dfpn_proofs += ts.dfpn_proofs;
             stats->dfpn_root_wins += ts.dfpn_root_wins;
@@ -1572,16 +2321,25 @@ auto GeniusPastimeSolver::Impl::run_full_dfpn_parallel(int attacker, int max_ply
             stats->component_potential_prunes += ts.component_potential_prunes;
             stats->component_gains_pruned += ts.component_gains_pruned;
             stats->vcf_zone_extensions += ts.vcf_zone_extensions;
+            stats->workspace_reuses += ts.workspace_reuses;
+            stats->workspace_delta_syncs += ts.workspace_delta_syncs;
+            stats->pruner_skips += ts.pruner_skips;
+            stats->d4_tt_lookups += ts.d4_tt_lookups;
+            stats->d4_tt_hits += ts.d4_tt_hits;
         }
         if (raw_win.load(std::memory_order_relaxed)) ++stats->raw_roots;
         const auto root_meta = dfpn_meta(AttackMode::Full, true, 0, false);
+        const auto [root_key, root_check, root_frame] = current_dfpn_key(attacker, root_meta);
         DfpnEntry root;
-        if (dfpn_witness(dfpn_key(hash, attacker, root_meta), dfpn_check(hash2,attacker,root_meta), root_meta, max_ply, root) &&
+        if (dfpn_witness(root_key, root_check, root_meta, max_ply, root, root_frame) &&
             root.pn == 0 && Clock::now() < hard_deadline && stats->total_nodes < total_node_budget) {
             deadline = hard_deadline;
             phase_node_limit=total_node_budget;
             stopped = false;
-            if (auto proof = extract_dfpn_proof(attacker, 0, max_ply, AttackMode::Full)) {
+            const auto started = Clock::now();
+            auto proof = extract_dfpn_proof(attacker, 0, max_ply, AttackMode::Full, 0, adaptive);
+            measure_certificate(Clock::now() - started, bool(proof));
+            if (proof) {
                 ++stats->dfpn_proofs;
                 return proof;
             }

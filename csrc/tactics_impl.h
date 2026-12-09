@@ -2,6 +2,7 @@
 
 #include "gomoku_tactics.h"
 #include "dfpn_delta.h"
+#include "dfpn_scheduler.h"
 #include "pairing_cut.h"
 #include "incidence_key.h"
 #include "rank_three_cut.h"
@@ -78,8 +79,14 @@ struct Moves {
         return false;
     }
     int count() const {
-        int total = 0;
-        for (const auto word : words) total += std::popcount(word);
+        int total = std::popcount(words[0]) + std::popcount(words[1]) +
+                    std::popcount(words[2]) + std::popcount(words[3]);
+        // Four words cover every supported board through 16x16. Larger
+        // boards use the same representation and include the upper words.
+        uint64_t upper = 0;
+        for (int i = 4; i < SetWords; ++i) upper |= words[i];
+        if (upper)
+            for (int i = 4; i < SetWords; ++i) total += std::popcount(words[i]);
         return total;
     }
     void add(const Moves& other) {
@@ -189,9 +196,29 @@ struct DfpnEntry {
     uint8_t flags = 0;  // bit0: hit_depth_cap, bit1: best_move_is_defense, bit2: exact disproof
     uint16_t horizon = 0;
     uint16_t proved_plies = 0;
+    uint16_t effort = 0;
     uint32_t check = 0;
 };
 static_assert(sizeof(DfpnEntry) == 32);
+
+struct DfpnCandidate {
+    int move;
+    uint32_t init_pn, init_dn;
+    bool is_defense;
+};
+
+struct DfpnChildState {
+    uint64_t key;
+    uint32_t check, pn, dn;
+    uint16_t depth;
+    uint8_t cap, meta;
+    uint32_t revision = 0;
+    uint16_t effort = 0;
+    uint8_t waited = 0;
+    uint8_t stalls = 0;
+    uint8_t frame = 0;
+};
+
 // One search budget and cache for all workers. Reservation counters in a
 // separate, bounded array are hints only: even slot collisions cannot affect
 // proof/disproof values or validity. Table slots still check the original key.
@@ -201,6 +228,7 @@ struct ParallelDfpn {
     static_assert(2 * sizeof(DfpnEntry) == 64 && DfpnTableSize % GroupWays == 0);
     struct alignas(64) Stripe {
         std::atomic_flag busy{};
+        std::atomic<uint32_t> version{0};
         void lock() noexcept {
             unsigned spins=0;
             while(busy.test_and_set(std::memory_order_acquire)) {
@@ -216,7 +244,70 @@ struct ParallelDfpn {
     };
     std::array<Stripe, Shards> stripes;
     const size_t mask;
+    const bool adaptive;
+    const unsigned workers;
+    const size_t reservation_mask;
     std::unique_ptr<std::atomic<uint16_t>[]> reservations;
+    std::unique_ptr<std::atomic<uint64_t>[]> reservation_keys;
+    std::unique_ptr<uint64_t[]> attempt_stamps;
+    alignas(64) std::atomic<uint64_t> next_attempt{64};
+    struct ProbeSlot {
+        std::atomic_flag active{};
+        uint64_t key = 0;
+    };
+    std::array<ProbeSlot, 256> probe_slots{};
+    alignas(64) std::atomic<uint64_t> probe_nodes{0};
+    std::atomic<int64_t> probe_ns{0};
+
+    bool probe_available() const {
+        return probe_nodes.load(std::memory_order_relaxed) &&
+               probe_ns.load(std::memory_order_relaxed) >= 8'000;
+    }
+
+    template<class T>
+    static T take(std::atomic<T>& remaining, T desired) {
+        T observed = remaining.load(std::memory_order_relaxed);
+        while (observed > 0) {
+            const T amount = std::min(observed, desired);
+            if (remaining.compare_exchange_weak(observed, observed - amount, std::memory_order_relaxed))
+                return amount;
+        }
+        return 0;
+    }
+
+    struct ProbeLease {
+        ParallelDfpn* owner;
+        ProbeSlot* slot = nullptr;
+        uint64_t nodes = 0;
+        int64_t nanoseconds = 0;
+
+        explicit ProbeLease(ParallelDfpn* p) : owner(p) {}
+        ProbeLease(const ProbeLease&) = delete;
+        ProbeLease& operator=(const ProbeLease&) = delete;
+        bool acquire(uint64_t key, uint64_t desired) {
+            if (!owner->probe_available()) return false;
+            auto& lane = owner->probe_slots[key & (owner->probe_slots.size() - 1)];
+            if (lane.active.test_and_set(std::memory_order_acquire)) return false;
+            slot = &lane;
+            if (key == lane.key) return false;
+            nodes = take(owner->probe_nodes, desired);
+            nanoseconds = take(owner->probe_ns, int64_t(72'000));
+            if (!nodes || nanoseconds < 8'000) return false;
+            lane.key = key;
+            return true;
+        }
+        void settle(uint64_t used, Clock::duration elapsed) {
+            nodes -= std::min(nodes, used);
+            const auto cost = std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();
+            nanoseconds -= std::min(nanoseconds, cost);
+        }
+        ~ProbeLease() {
+            if (!slot) return;
+            if (nodes) owner->probe_nodes.fetch_add(nodes, std::memory_order_relaxed);
+            if (nanoseconds) owner->probe_ns.fetch_add(nanoseconds, std::memory_order_relaxed);
+            slot->active.clear(std::memory_order_release);
+        }
+    };
     // Presence/finality filter: no proofs or proof numbers are read from this
     // approximate index. An old hint causes at most a missed lookup.
     // Pack both fingerprints into one non-authoritative atomic snapshot.
@@ -240,43 +331,117 @@ struct ParallelDfpn {
         const uint32_t old = h.load(std::memory_order_relaxed);
         const uint32_t next = (old & ~(0xffffu << shift)) | stamp;
         if (old != next) h.store(next, std::memory_order_relaxed);
+        if (adaptive) {
+            auto& version = stripes[(index / GroupWays) & (Shards - 1)].version;
+            // This stripe's lock serializes publishers.
+            version.store(version.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+        }
         if (terminal) terminal_revision[remaining].fetch_add(1, std::memory_order_release);
     }
     std::vector<DfpnEntry>& table;
     std::vector<uint64_t>& identities;
     const uint64_t node_limit;
-    std::atomic<uint64_t> nodes{0};
-    std::atomic<bool> finished{false};
+    alignas(64) std::atomic<uint64_t> nodes{0};
+    alignas(64) std::atomic<bool> finished{false};
+    alignas(64) std::array<std::atomic<uint64_t>, detail::DfpnSurvival::NumBuckets> shared_survival{};
+    std::array<detail::DfpnSurvival::Sample, detail::DfpnSurvival::NumBuckets> survival_baseline{};
+    const bool marginal_drba;
 
-    ParallelDfpn(std::vector<DfpnEntry>& table, std::vector<uint64_t>& identities, uint64_t limit, size_t slots)
-      : mask(slots - 1), reservations(std::make_unique<std::atomic<uint16_t>[]>(slots)),
+    ParallelDfpn(std::vector<DfpnEntry>& table, std::vector<uint64_t>& identities,
+                 uint64_t limit, size_t slots, bool adaptive = false, unsigned workers = 1)
+      : mask(slots - 1), adaptive(adaptive), workers(workers),
+        reservation_mask((adaptive ? std::min<size_t>(slots, 4096) : slots) - 1),
+        reservations(std::make_unique<std::atomic<uint16_t>[]>(reservation_mask + 1)),
+        reservation_keys(adaptive ? std::make_unique<std::atomic<uint64_t>[]>(reservation_mask + 1) : nullptr),
+        attempt_stamps(adaptive ? std::make_unique<uint64_t[]>(slots) : nullptr),
         hints(std::make_unique<std::atomic<uint32_t>[]>(slots / GroupWays)),
-        table(table), identities(identities), node_limit(limit) {}
-    size_t slot(uint64_t key) const { return key & mask; }
-    Stripe& lock(uint64_t key) { return stripes[(slot(key) / GroupWays) & (Shards - 1)]; }
-    unsigned busy(uint64_t key) const {
-        return reservations[slot(key)].load(std::memory_order_relaxed);
+        table(table), identities(identities), node_limit(limit),
+        marginal_drba(adaptive && detail::dfpn_feature_enabled(detail::FeatureMarginalDrba)) {
+        if (marginal_drba)
+            detail::SharedSurvivalPrior::instance().seed_into(shared_survival, survival_baseline);
     }
+
+    size_t slot(uint64_t key) const { return key & mask; }
+    size_t stripe_index(uint64_t key) const { return (slot(key) / GroupWays) & (Shards - 1); }
+    Stripe& lock(uint64_t key) { return stripes[stripe_index(key)]; }
+    uint32_t changed(uint64_t key) const {
+        return stripes[stripe_index(key)].version.load(std::memory_order_acquire);
+    }
+    unsigned busy(uint64_t key) const {
+        const size_t lane = key & reservation_mask;
+        const unsigned count = reservations[lane].load(std::memory_order_acquire);
+        if (!adaptive) return count;
+        if (count == UINT16_MAX || reservation_keys[lane].load(std::memory_order_relaxed) != key) return 0;
+        return count;
+    }
+
+
     unsigned take_nodes() {
         uint64_t n = nodes.load(std::memory_order_relaxed);
         while (n < node_limit) {
-            const auto amount = unsigned(std::min<uint64_t>(32,node_limit-n));
+            const auto amount = adaptive ? detail::DfpnWork::claim(node_limit - n, workers)
+                                         : unsigned(std::min<uint64_t>(32, node_limit - n));
             if (nodes.compare_exchange_weak(n, n + amount, std::memory_order_relaxed)) return amount;
         }
         return 0;
     }
+    void return_nodes(unsigned count) {
+        if (adaptive && count) nodes.fetch_sub(count, std::memory_order_relaxed);
+    }
+
     struct Reservation {
-        std::atomic<uint16_t>* count;
-        Reservation(ParallelDfpn* p, uint64_t key) : count(p ? &p->reservations[p->slot(key)] : nullptr) {
-            if (count) count->fetch_add(1, std::memory_order_relaxed);
+        ParallelDfpn* owner;
+        uint64_t key;
+        Reservation(ParallelDfpn* p, uint64_t key) : owner(p), key(key) {
+            if (!owner) return;
+            const auto lane = key & p->reservation_mask;
+            if (!p->adaptive) {
+                p->reservations[lane].fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            auto& count = p->reservations[lane];
+            auto& identity = p->reservation_keys[lane];
+            uint16_t observed = count.load(std::memory_order_acquire);
+            while (observed != UINT16_MAX) {
+                if (!observed) {
+                    if (!count.compare_exchange_weak(observed, UINT16_MAX, std::memory_order_acquire)) continue;
+                    identity.store(key, std::memory_order_relaxed);
+                    count.store(1, std::memory_order_release);
+                    return;
+                }
+                if (identity.load(std::memory_order_relaxed) != key) break;
+                if (!count.compare_exchange_weak(observed, uint16_t(observed + 1), std::memory_order_acquire))
+                    continue;
+                // A zero-to-one transition may have recycled the lane between
+                // reading the key and incrementing the count. Holding a count
+                // now pins the owner, so a mismatched claim can be released.
+                if (identity.load(std::memory_order_relaxed) == key) return;
+                count.fetch_sub(1, std::memory_order_release);
+                break;
+            }
+            owner = nullptr;
         }
-        ~Reservation() { if (count) count->fetch_sub(1, std::memory_order_relaxed); }
+        Reservation(const Reservation&) = delete;
+        Reservation& operator=(const Reservation&) = delete;
+        ~Reservation() {
+            if (owner) owner->reservations[key & owner->reservation_mask].fetch_sub(1, std::memory_order_release);
+        }
     };
 };
 
+inline bool dfpn_adaptive_config() {
+    const char* setting = std::getenv("GOMOKU_DFPN_SCHEDULER");
+    return !setting || (setting[0] == '1' && setting[1] == '\0');
+}
+
+inline bool dfpn_pool_only_config() {
+    const char* setting = std::getenv("GOMOKU_DFPN_SCHEDULER");
+    return setting && setting[0] == '2' && setting[1] == '\0';
+}
+
 inline int dfpn_worker_count() {
-    // Six workers total, including the caller. The short-budget guard in
-    // run_full_dfpn_parallel still uses the original single-worker path.
+    if (const char* setting = std::getenv("GOMOKU_DFPN_THREADS"))
+        if (setting[0] >= '1' && setting[0] <= '8' && setting[1] == '\0') return setting[0] - '0';
     return int(std::min(6u, std::max(1u, std::thread::hardware_concurrency())));
 }
 
@@ -389,12 +554,24 @@ template<typename T, size_t N = 12> struct DfpnChildren {
         }
         ++count;
     }
+    void assign_from(std::span<const T> src) {
+        count = src.size();
+        if (count <= N) {
+            std::copy_n(src.data(), count, small.data());
+            large.clear();
+        } else {
+            large.assign(src.begin(), src.end());
+        }
+    }
     void clear() { count = 0; large.clear(); }
     size_t size() const { return count; }
     bool empty() const { return count==0; }
     T* begin() { return count<=N ? small.data() : large.data(); }
     T* end() { return begin()+count; }
+    const T* begin() const { return count<=N ? small.data() : large.data(); }
+    const T* end() const { return begin()+count; }
     T& operator[](size_t i) { return begin()[i]; }
+    const T& operator[](size_t i) const { return begin()[i]; }
     T& front() { return (*this)[0]; }
     T& back() { return (*this)[count-1]; }
 };
@@ -420,13 +597,23 @@ template<class Frame> struct SearchFrames {
         return *slots[active++];
     }
     Lease borrow() { return Lease(*this); }
-};
 
-struct DfpnChildState {
-    uint64_t key;
-    uint32_t check,pn,dn;
-    uint16_t depth;
-    uint8_t cap,meta;
+    struct Reuse {
+        SearchFrames& instance;
+        SearchFrames& parked;
+
+        explicit Reuse(SearchFrames& instance) : instance(instance), parked(local()) {
+            instance.slots.swap(parked.slots);
+        }
+        Reuse(const Reuse&) = delete;
+        Reuse& operator=(const Reuse&) = delete;
+        ~Reuse() { instance.slots.swap(parked.slots); }
+
+        static SearchFrames& local() {
+            static thread_local SearchFrames frames;
+            return frames;
+        }
+    };
 };
 
 template <auto M> struct DfpnColumn {
@@ -444,6 +631,7 @@ struct DfpnResult {
     bool used_tt = false;
     bool used_defense = false;
     int proved_plies = 0;
+    bool partial = false;
 };
 
 // Appendix D-8: Exact bilateral minimal-window antichain disproof entry.
@@ -485,6 +673,10 @@ struct BoardGeometry {
     std::array<Moves, MaxCells> line_dependents;
     std::array<std::array<uint64_t, 2>, MaxCells> placement_keys{};
     std::array<std::array<uint32_t, 2>, MaxCells> placement_keys2{};
+    std::array<std::array<uint16_t, MaxCells>, 8> sym_to{};
+    std::array<std::array<uint16_t, MaxCells>, 8> sym_from{};
+    std::array<std::array<std::array<uint64_t, 8>, 2>, MaxCells> placement_keys_d4{};
+    std::array<std::array<std::array<uint32_t, 8>, 2>, MaxCells> placement_keys2_d4{};
     std::array<int, 32> endpoint_offsets{};
     std::array<std::array<uint8_t, 4>, MaxCells> cell_line{};
     std::array<std::array<uint8_t, 4>, MaxCells> cell_pos{};
@@ -493,13 +685,63 @@ struct BoardGeometry {
 std::shared_ptr<const BoardGeometry> geometry_for(int size);
 
 struct GeniusPastimeSolver::Impl {
+    // -------------------------------------------------------------------------
+    // Zone 1 (Hot): Read-only geometry references + per-move / per-node state
+    // Kept contiguous and cache-line aligned to minimize L1/L2 pollution.
+    // -------------------------------------------------------------------------
     int size;
     int cells;
     std::shared_ptr<const BoardGeometry> geometry;
-    Windows windows;
     const decltype(BoardGeometry::linked_windows)& linked_windows;
     const decltype(BoardGeometry::link_offsets)& link_offsets;
     const decltype(BoardGeometry::window_footprints)& window_footprints;
+    const decltype(BoardGeometry::line_dependents)& line_dependents;
+    const decltype(BoardGeometry::placement_keys)& placement_keys;
+    const decltype(BoardGeometry::placement_keys2)& placement_keys2;
+    const decltype(BoardGeometry::sym_to)& sym_to;
+    const decltype(BoardGeometry::sym_from)& sym_from;
+    const decltype(BoardGeometry::placement_keys_d4)& placement_keys_d4;
+    const decltype(BoardGeometry::placement_keys2_d4)& placement_keys2_d4;
+    const decltype(BoardGeometry::endpoint_offsets)& endpoint_offsets;
+    const decltype(BoardGeometry::cell_line)& cell_line;
+    const decltype(BoardGeometry::cell_pos)& cell_pos;
+    const decltype(BoardGeometry::cell_len)& cell_len;
+
+    alignas(64) uint64_t hash = 0;
+    uint32_t hash2 = 0;
+    std::array<uint64_t, 8> hash_d4{};
+    std::array<uint32_t, 8> hash2_d4{};
+    bool track_goal_windows = false;
+    bool active_two_valid = false;
+    bool delta_full_play = false;
+    bool workspace_initialized = false;
+    bool d4_active = false;
+    std::array<int, 2> completed{};
+    std::array<int, 2> live_windows{};
+    std::array<std::array<int, 3>, 2> open_windows{};
+    Moves legal, dead_cells;
+    std::array<Moves, 2> occupied;
+    std::array<std::array<Moves, 3>, 2> moves;
+    std::array<Moves, 2> double_fours;
+    std::array<int8_t, MaxCells> grid{};
+    std::array<uint8_t, MaxCells> live_window_count{};
+    std::array<std::array<std::array<uint8_t, MaxCells>, 3>, 2> counts{};
+    std::array<std::array<uint32_t, MaxCells>, 2> endpoint_bits{};
+    std::array<std::array<std::array<uint32_t, 49>, 4>, 2> line_bits{};
+    std::array<std::array<uint64_t, (MaxWindows + 63) / 64>, 2> goal_windows{};
+
+    static constexpr uint32_t window_weight(int own_stones, int opp_stones) {
+        return opp_stones == 0 && own_stones < 5 ? (1u << own_stones) : 0u;
+    }
+
+    // -------------------------------------------------------------------------
+    // Zone 2 (Medium): Incremental scratch & per-worker DFPN search state
+    // -------------------------------------------------------------------------
+    alignas(64) Windows windows;
+    std::array<std::array<std::array<uint8_t, 32>, MaxCells>, 2> endpoint_refs{};
+    std::array<std::array<uint32_t, MaxCells>, 2> active_two{};
+    std::array<Moves, 2> line_live_threes, dirty_line_threes;
+    std::array<bool, 2> line_three_tracking{};
     struct ThreeDelta {
         struct Gain {
             Moves blockers;
@@ -511,50 +753,206 @@ struct GeniusPastimeSolver::Impl {
         std::vector<uint8_t> fork_counts;
         Moves dirty_counts,follow_count;
         void reset() { *this={}; }
+        void clear_keep_capacity() {
+            if (!gains.empty()) {
+                gains.clear();
+                blocker_refs.fill(0);
+            }
+            fork_counts.clear();
+            singles = multis = blocks = dirty = follow_class = {};
+            dirty_counts = follow_count = {};
+        }
     };
     std::array<ThreeDelta,2> three_delta;
-    bool delta_full_play = false;
-    std::array<std::array<uint32_t,MaxCells>,2> active_two{};
-    bool active_two_valid=false;
-    const decltype(BoardGeometry::line_dependents)& line_dependents;
-    std::array<Moves, 2> line_live_threes, dirty_line_threes;
-    std::array<bool, 2> line_three_tracking{};
-    const decltype(BoardGeometry::placement_keys)& placement_keys;
-    const decltype(BoardGeometry::placement_keys2)& placement_keys2;
-    std::array<int8_t, MaxCells> grid{};
-    Moves legal, dead_cells;
-    std::array<uint8_t, MaxCells> live_window_count{};
-    std::array<Moves, 2> occupied;
-    std::array<int, 2> completed{};
-    std::array<int, 2> live_windows{};
-    static constexpr uint32_t window_weight(int own_stones, int opp_stones) {
-        return opp_stones == 0 && own_stones < 5 ? (1u << own_stones) : 0u;
-    }
-    std::array<std::array<Moves, 3>, 2> moves;
-    std::array<std::array<int, 3>, 2> open_windows{};
-    std::array<std::array<uint64_t, (MaxWindows + 63) / 64>, 2> goal_windows{};
-    bool track_goal_windows = false;
-    std::array<std::array<std::array<uint8_t, MaxCells>, 3>, 2> counts{};
-    std::array<std::array<std::array<uint8_t, 32>, MaxCells>, 2> endpoint_refs{};
-    std::array<std::array<uint32_t, MaxCells>, 2> endpoint_bits{};
-    std::array<Moves, 2> double_fours;
-    const decltype(BoardGeometry::endpoint_offsets)& endpoint_offsets;
-    std::array<std::array<std::array<uint32_t, 49>, 4>, 2> line_bits{};
-    const decltype(BoardGeometry::cell_line)& cell_line;
-    const decltype(BoardGeometry::cell_pos)& cell_pos;
-    const decltype(BoardGeometry::cell_len)& cell_len;
 
-    std::vector<Memo> table;
-    std::vector<ExactMemo> exact;
+    Clock::time_point deadline;
+    Clock::time_point hard_deadline;
+    SolverTelemetry* stats;
+    uint64_t phase_node_limit = 0;
+    uint64_t total_node_budget = 0;
+    bool stopped = false;
+    int root_cap = 0;
+    int lemma_attempts_remaining = 0;
     size_t dfpn_slot_mask = DfpnTableSize - 1;
-    std::vector<DfpnEntry> dfpn_table;
-    // Occupancy sidecar only read or filled for terminal values. Each slot
-    // stores both colors, without hashes, under the same stripe lock.
-    std::vector<uint64_t> dfpn_identities;
     uint16_t dfpn_epoch = 1;
     ParallelDfpn* parallel_dfpn = nullptr;
+    const Impl* shared_certificate_table = nullptr;
+    const std::vector<DisproofBucket>* shared_vct_disproofs = nullptr;
     bool dfpn_helper = false;
+    bool dfpn_urgent = false;
+    uint8_t dfpn_progress = 0;
+    Clock::time_point search_start{};
+    Clock::duration search_budget_time{};
+    detail::DfpnSurvival dfpn_survival;
+    detail::PrunerBandit pruner_bandit;
     uint32_t dfpn_credit = 0;
+    detail::DfpnExit dfpn_exit = detail::DfpnExit::Continue;
+    uint64_t dfpn_slice_end = UINT64_MAX;
+    uint64_t dfpn_attempt = 0;
+    uint64_t dfpn_attempt_sequence = 0;
+    uint64_t dfpn_attempt_nodes = 0;
+    struct Forecast {
+        DfpnEntry entry;
+        uint64_t generation = 0;
+        uint32_t revision = UINT32_MAX;
+    };
+    mutable std::array<Forecast, 64> dfpn_forecasts{};
+    uint64_t dfpn_forecast_gen = 1;
+    void reset_forecasts() {
+        if (++dfpn_forecast_gen == 0) {
+            dfpn_forecasts.fill({});
+            dfpn_forecast_gen = 1;
+        }
+    }
+
+
+    bool adaptive_dfpn() const { return parallel_dfpn && parallel_dfpn->adaptive; }
+    bool marginal_drba_enabled() const { return parallel_dfpn && parallel_dfpn->marginal_drba; }
+
+    struct ScheduledChild {
+        int index;
+        uint64_t work = 0;
+    };
+
+    ScheduledChild schedule_child(DfpnChildren<DfpnChildState>& children, int best, bool proof_axis,
+                                  uint32_t ceiling, bool all_required,
+                                  int remaining = 12, uint16_t open_siblings = 0, uint16_t total_siblings = 0) {
+        if (!adaptive_dfpn() || !dfpn_helper || children.size() < 2 ||
+            !parallel_dfpn->busy(children[best].key)) return {best};
+        const auto primary = proof_axis ? children[best].pn : children[best].dn;
+        const bool drba_v2 = marginal_drba_enabled();
+        const auto cap = drba_v2
+            ? detail::DfpnWork::near_optimal_cap(primary, ceiling, dfpn_progress)
+            : std::min<uint64_t>(ceiling - 1,
+                uint64_t(primary) + (dfpn_urgent ? 0 : std::max(2u, primary / 2)));
+        int selected = best;
+        uint64_t weight = 0, total = 0;
+        if (drba_v2) {
+            std::array<uint64_t, 64> raw_weights{};
+            std::array<uint16_t, 64> eligible_idx{};
+            unsigned eligible = 0;
+            uint64_t max_raw = 0;
+            for (size_t i = 0; i < children.size(); ++i) {
+                auto& child = children[i];
+                const auto focus = proof_axis ? child.pn : child.dn;
+                const auto other = proof_axis ? child.dn : child.pn;
+                if (!focus || !other || focus > cap) continue;
+                if (child.waited < UINT8_MAX) ++child.waited;
+                const auto cost = detail::DfpnWork::estimate(focus, other, child.effort, all_required);
+                const auto priority = detail::DfpnWork::priority(cost, parallel_dfpn->busy(child.key),
+                                                                 child.waited, all_required);
+                const auto learned = dfpn_survival.marginal_multiplier(
+                    proof_axis, focus, other, child.effort, remaining, all_required,
+                    open_siblings, total_siblings, &parallel_dfpn->shared_survival);
+                const uint64_t raw = (priority * uint64_t(learned)) /
+                    (64ull * (4u + std::min(8u, unsigned(child.stalls))));
+                if (eligible < 64u) {
+                    eligible_idx[eligible] = uint16_t(i);
+                    raw_weights[eligible] = raw;
+                    ++eligible;
+                }
+                max_raw = std::max(max_raw, raw);
+            }
+            if (!max_raw || eligible < 2u) return {best};
+            for (unsigned e = 0; e < eligible; ++e) {
+                const uint64_t conc = detail::DfpnWork::concentrate(raw_weights[e], max_raw, dfpn_progress);
+                total += conc;
+                if (conc > weight) {
+                    weight = conc;
+                    selected = int(eligible_idx[e]);
+                }
+            }
+        } else {
+        for (size_t i = 0; i < children.size(); ++i) {
+            auto& child = children[i];
+            const auto focus = proof_axis ? child.pn : child.dn;
+            const auto other = proof_axis ? child.dn : child.pn;
+            if (!focus || !other || focus > cap) continue;
+            if (child.waited < UINT8_MAX) ++child.waited;
+            const auto cost = detail::DfpnWork::estimate(focus, other, child.effort, all_required);
+            const auto priority = detail::DfpnWork::priority(cost, parallel_dfpn->busy(child.key), child.waited, all_required);
+            const auto learned = dfpn_survival.multiplier(proof_axis, focus, all_required, child.effort);
+            const auto value = priority * learned / (64u * (4u + std::min(8u, unsigned(child.stalls))));
+            total += value;
+            if (value > weight) {
+                selected = int(i);
+                weight = value;
+            }
+        }
+        }
+        if (selected == best || total == 0) return {best};
+        children[selected].waited = 0;
+        const auto end = std::min(dfpn_slice_end, phase_node_limit);
+        const auto available = end > stats->total_nodes ? end - stats->total_nodes : 0;
+        const auto picked = available / (1 + std::min(2u, unsigned(children[selected].stalls)));
+        const auto work = drba_v2
+            ? detail::DfpnWork::marginal_lease(picked, weight, total, dfpn_progress)
+            : detail::DfpnWork::lease(picked, weight, total);
+        if (work < 8) return {best};
+        ++stats->dfpn_speculations;
+        return {selected, work};
+    }
+
+    void observe_dfpn_child(DfpnChildState& state, const DfpnResult& result,
+                            bool proof_axis, uint64_t work, uint64_t before, int remaining = 12) {
+        const auto nodes = stats->total_nodes - before;
+        const auto effort = std::min<uint64_t>(UINT16_MAX, nodes);
+        state.effort = uint16_t((uint32_t(state.effort) + effort + 1) / 2);
+        if (result.pn != state.pn || result.dn != state.dn) state.stalls = 0;
+        else if (result.partial && state.stalls < UINT8_MAX) ++state.stalls;
+        if (work && nodes && (!stopped || dfpn_exit == detail::DfpnExit::Yield)) {
+            const auto focus = proof_axis ? state.pn : state.dn;
+            if (marginal_drba_enabled()) {
+                dfpn_survival.observe_at(proof_axis, focus, remaining, nodes,
+                                         proof_axis ? !result.pn : !result.dn,
+                                         proof_axis ? !result.dn : !result.pn,
+                                         &parallel_dfpn->shared_survival);
+            } else {
+                dfpn_survival.observe(proof_axis, focus, nodes, proof_axis ? !result.pn : !result.dn,
+                                      proof_axis ? !result.dn : !result.pn);
+            }
+        }
+    }
+
+    bool expensive_work_available() {
+        if (!adaptive_dfpn() || (stats->total_nodes & 3u) != 0) return true;
+        if (Clock::now() < deadline) return true;
+        dfpn_exit = detail::DfpnExit::Deadline;
+        stopped = true;
+        return false;
+    }
+
+    struct DfpnAttempt {
+        Impl& b;
+        uint64_t attempt, nodes;
+        explicit DfpnAttempt(Impl& b) : b(b), attempt(b.dfpn_attempt), nodes(b.dfpn_attempt_nodes) {
+            if (b.adaptive_dfpn()) {
+                if ((b.dfpn_attempt_sequence & 63u) == 0)
+                    b.dfpn_attempt_sequence = b.parallel_dfpn->next_attempt.fetch_add(64, std::memory_order_relaxed);
+                b.dfpn_attempt = b.dfpn_attempt_sequence++;
+                b.dfpn_attempt_nodes = b.stats->total_nodes;
+            }
+        }
+        ~DfpnAttempt() {
+            b.dfpn_attempt = attempt;
+            b.dfpn_attempt_nodes = nodes;
+        }
+    };
+
+    struct DfpnSlice {
+        Impl& b;
+        uint64_t previous;
+        DfpnSlice(Impl& b, uint64_t work) : b(b), previous(b.dfpn_slice_end) {
+            if (work) b.dfpn_slice_end = std::min(previous, b.stats->total_nodes + work);
+        }
+        ~DfpnSlice() {
+            b.dfpn_slice_end = previous;
+            if (b.dfpn_exit == detail::DfpnExit::Yield && b.stats->total_nodes < previous) {
+                b.dfpn_exit = detail::DfpnExit::Continue;
+                b.stopped = false;
+            }
+        }
+    };
     struct SupportPlan {
         std::array<Moves, 2> board;
         Moves replies;
@@ -564,108 +962,301 @@ struct GeniusPastimeSolver::Impl {
     };
     using SupportPlans = std::unordered_multimap<uint64_t,SupportPlan>;
     SupportPlans support_plans;
+    std::chrono::microseconds certificate_cost{2750};
+    static constexpr auto MinAdaptiveSearchTime = std::chrono::milliseconds(9);
+    static constexpr auto MinAdaptiveTailTime = std::chrono::milliseconds(25);
+    Clock::duration certificate_budget(Clock::duration available, bool allow_adaptive = true) const {
+        const auto minimum = std::min<Clock::duration>(available / 8, std::chrono::microseconds(2750));
+        if (!allow_adaptive || !dfpn_adaptive_config() || available < MinAdaptiveSearchTime) return minimum;
+        // A small measured floor includes dispatch and cleanup around replay.
+        // Leave the rest to search once repeated observations support it.
+        const auto reserve = std::max(std::chrono::microseconds(1250), certificate_cost);
+        return std::min<Clock::duration>(available / 6, reserve);
+    }
+    void measure_certificate(Clock::duration measured, bool complete) {
+        if (!dfpn_adaptive_config()) return;
+        const auto sample = std::chrono::duration_cast<std::chrono::microseconds>(measured) * 2;
+        auto next = (certificate_cost * 7 + sample) / 8;
+        if (!complete) next = std::max(next, certificate_cost + std::chrono::microseconds(250));
+        certificate_cost = std::clamp(next, std::chrono::microseconds(500), std::chrono::microseconds(8500));
+    }
     Clock::duration full_probe_time{};
     uint64_t full_probe_nodes = 0;
     std::array<uint64_t,256> full_probe_tried{};
     struct ProofLedger {
+        bool reuse_verified = false;
         struct Shard {
             std::mutex lock;
             struct Witness {
                 DfpnEntry entry;
                 std::array<Moves,2> stones;
+                Proof verified;
+                uint8_t verified_frame = 0;
             };
             std::unordered_map<uint64_t,Witness> wins;
             SupportPlans plans;
+            std::atomic<uint64_t> plan_presence{0};
+            std::atomic<uint32_t> plan_version{0};
         };
         std::array<Shard,64> shards;
     };
     ProofLedger* ledger = nullptr;
 
-    std::array<LemmaBucket, LemmaBuckets> lemmas{};
-    bool has_lemmas = false;
-
+    // -------------------------------------------------------------------------
+    // Zone 3 (Cold): Root-only caches (never allocated on persistent workers)
+    // -------------------------------------------------------------------------
+    alignas(64) std::vector<Memo> table;
+    std::vector<ExactMemo> exact;
+    std::vector<DfpnEntry> dfpn_table;
+    // Occupancy sidecar only read or filled for terminal values. Each slot
+    // stores both colors, without hashes, under the same stripe lock.
+    std::vector<uint64_t> dfpn_identities;
+    std::array<std::vector<WindowState>, 7> dfpn_window_scratch;
     std::vector<DisproofBucket> vcf_disproof_bank;
-    bool has_vcf_disproofs = false;
-
     std::vector<DisproofBucket> vct_disproof_bank;
-    bool has_vct_disproofs = false;
-    std::array<SemanticDisproofEntry, SemanticCacheSize> semantic_cache{};
-    unsigned semantic_next = 0;
-    bool has_semantic_cache = false;
-    std::array<detail::IncidenceKey, 128> incidence_disproofs{};
     std::vector<KernelMemo> kernel_scratch;
     uint32_t kernel_generation = 0;
-
-    uint64_t hash = 0;
-    uint32_t hash2 = 0;
-    Clock::time_point deadline;
-    Clock::time_point hard_deadline;
-    SolverTelemetry* stats;
-    uint64_t phase_node_limit = 0;
-    uint64_t total_node_budget = 0;
-    bool stopped = false;
-    int root_cap = 0;
-    int lemma_attempts_remaining = 0;
+    bool has_lemmas = false;
+    bool has_vcf_disproofs = false;
+    bool has_vct_disproofs = false;
+    bool has_semantic_cache = false;
     ProofGuide proof_guide;
     int guide_evaluations = 0;
 
+    struct RootCertificate {
+        std::array<Moves, 2> canonical;
+        Proof proof;
+        uint16_t free = 0;
+        uint8_t frame = 0, player = 0;
+    };
+    struct ColdRootState {
+        std::array<LemmaBucket, LemmaBuckets> lemmas{};
+        std::array<SemanticDisproofEntry, SemanticCacheSize> semantic_cache{};
+        unsigned semantic_next = 0;
+        std::array<detail::IncidenceKey, 128> incidence_disproofs{};
+        std::array<RootCertificate, 8> root_certificates{};
+        unsigned next_root_certificate = 0;
+    };
+    std::unique_ptr<ColdRootState> cold_root;
+    ColdRootState& cold() {
+        if (!cold_root) cold_root = std::make_unique<ColdRootState>();
+        return *cold_root;
+    }
+
     Impl(int size, SolverTelemetry& stats)
         : Impl(size,stats,geometry_for(size)) {}
-    Impl(int size, SolverTelemetry& stats, std::shared_ptr<const BoardGeometry> shape)
+    Impl(int size, SolverTelemetry& stats, std::shared_ptr<const BoardGeometry> shape,
+         std::vector<WindowState> scratch = {})
         : size(size), cells(size*size), geometry(std::move(shape)),
-          windows{geometry->window_geom,std::vector<WindowState>(geometry->window_geom->size())},
           linked_windows(geometry->linked_windows),
           link_offsets(geometry->link_offsets),
           window_footprints(geometry->window_footprints),
           line_dependents(geometry->line_dependents),
           placement_keys(geometry->placement_keys),
           placement_keys2(geometry->placement_keys2),
+          sym_to(geometry->sym_to),
+          sym_from(geometry->sym_from),
+          placement_keys_d4(geometry->placement_keys_d4),
+          placement_keys2_d4(geometry->placement_keys2_d4),
           endpoint_offsets(geometry->endpoint_offsets),
           cell_line(geometry->cell_line),
           cell_pos(geometry->cell_pos),
-          cell_len(geometry->cell_len), stats(&stats) { ensure_line11_lut(); }
+          cell_len(geometry->cell_len),
+          windows{geometry->window_geom, std::move(scratch)},
+          stats(&stats) {
+        ensure_line11_lut();
+        windows.state.resize(geometry->window_geom->size());
+    }
 
-    std::unique_ptr<Impl> parallel_clone(SolverTelemetry& out,ParallelDfpn& context) const {
-        auto b=std::make_unique<Impl>(size,out,geometry);
-        b->windows.state=windows.state;
-        b->grid=grid;
-        b->legal=legal;
-        b->dead_cells=dead_cells;
-        b->live_window_count=live_window_count;
-        b->occupied=occupied;
-        b->completed=completed;
-        b->live_windows=live_windows;
-        b->moves=moves;
-        b->open_windows=open_windows;
-        b->goal_windows=goal_windows;
-        b->track_goal_windows=track_goal_windows;
-        b->counts=counts;
-        b->endpoint_refs=endpoint_refs;
-        b->endpoint_bits=endpoint_bits;
-        b->double_fours=double_fours;
-        b->line_bits=line_bits;
-        b->active_two=active_two;
-        b->active_two_valid=active_two_valid;
-        b->delta_full_play=delta_full_play;
-        b->line_live_threes=line_live_threes;
-        b->dirty_line_threes=dirty_line_threes;
-        b->line_three_tracking=line_three_tracking;
-        b->hash=hash;
-        b->hash2=hash2;
-        b->deadline=deadline;
-        b->hard_deadline=hard_deadline;
-        b->phase_node_limit=phase_node_limit;
-        b->total_node_budget=total_node_budget;
-        b->root_cap=root_cap;
-        b->dfpn_epoch=dfpn_epoch;
-        b->dfpn_slot_mask=dfpn_slot_mask;
-        b->ledger=ledger;
-        b->full_probe_time=full_probe_time;
-        b->full_probe_nodes=full_probe_nodes;
-        b->has_vct_disproofs=has_vct_disproofs;
-        b->vct_disproof_bank=vct_disproof_bank;
-        b->dfpn_helper=true; b->parallel_dfpn=&context;
+    struct DfpnKeyInfo {
+        uint64_t key;
+        uint32_t check;
+        uint8_t frame;
+    };
+
+    Moves transform_moves(const Moves& src, uint8_t frame) const {
+        if (frame == 0) return src;
+        Moves dst;
+        auto copy = src;
+        const auto& lut = sym_to[frame];
+        for (int m; (m = copy.pop()) >= 0;) dst.set(lut[m]);
+        return dst;
+    }
+
+    void recompute_d4_hashes() {
+        const uint64_t base1 = mix(uint64_t(size) << 32);
+        const uint32_t base2 = uint32_t(mix((uint64_t(size) << 32) ^ 0x693a742bc2631217ULL));
+        hash_d4.fill(base1);
+        hash2_d4.fill(base2);
+        for (int p = 0; p < 2; ++p) {
+            auto stones = occupied[p];
+            for (int m; (m = stones.pop()) >= 0;) {
+                const auto& k1 = placement_keys_d4[m][p];
+                const auto& k2 = placement_keys2_d4[m][p];
+                for (int f = 0; f < 8; ++f) {
+                    hash_d4[f] ^= k1[f];
+                    hash2_d4[f] ^= k2[f];
+                }
+            }
+        }
+    }
+
+    bool should_enable_d4() const {
+        if (!detail::dfpn_feature_enabled(detail::FeatureRecursiveD4)) return false;
+        if (const char* force = std::getenv("GOMOKU_DFPN_D4_ALWAYS"))
+            if (force[0] == '1' && force[1] == '\0') return true;
+        if (occupied[0].count() + occupied[1].count() <= 16) return true;
+        for (uint8_t f = 1; f < 8; ++f) {
+            const auto s0 = transform_moves(occupied[0], f);
+            const auto s1 = transform_moves(occupied[1], f);
+            Moves diff;
+            for (int i = 0; i < SetWords; ++i)
+                diff.words[i] = (occupied[0].words[i] ^ s0.words[i]) |
+                                (occupied[1].words[i] ^ s1.words[i]);
+            if (diff.count() <= 4) return true;
+        }
+        return false;
+    }
+
+    DfpnKeyInfo current_dfpn_key(int attacker, uint8_t meta) const {
+        if (!d4_active) return {dfpn_key(hash, attacker, meta), dfpn_check(hash2, attacker, meta), 0};
+        uint8_t best_f = 0;
+        uint64_t best_h = hash_d4[0];
+        uint32_t best_h2 = hash2_d4[0];
+        for (uint8_t f = 1; f < 8; ++f) {
+            if (hash_d4[f] < best_h || (hash_d4[f] == best_h && hash2_d4[f] < best_h2)) {
+                best_h = hash_d4[f]; best_h2 = hash2_d4[f]; best_f = f;
+            }
+        }
+        return {dfpn_key(best_h, attacker, meta), dfpn_check(best_h2, attacker, meta), best_f};
+    }
+
+    DfpnKeyInfo child_dfpn_key(int move, int mover, int attacker, uint8_t meta) const {
+        if (!d4_active) {
+            return {dfpn_child_key(move, mover, attacker, meta),
+                    dfpn_check(hash2 ^ placement_keys2[move][mover], attacker, meta), 0};
+        }
+        const auto& k1 = placement_keys_d4[move][mover];
+        const auto& k2 = placement_keys2_d4[move][mover];
+        uint8_t best_f = 0;
+        uint64_t best_h = hash_d4[0] ^ k1[0];
+        uint32_t best_h2 = hash2_d4[0] ^ k2[0];
+        for (uint8_t f = 1; f < 8; ++f) {
+            const uint64_t h = hash_d4[f] ^ k1[f];
+            const uint32_t h2 = hash2_d4[f] ^ k2[f];
+            if (h < best_h || (h == best_h && h2 < best_h2)) {
+                best_h = h; best_h2 = h2; best_f = f;
+            }
+        }
+        return {dfpn_key(best_h, attacker, meta), dfpn_check(best_h2, attacker, meta), best_f};
+    }
+
+    std::unique_ptr<Impl> parallel_clone(SolverTelemetry& out, ParallelDfpn* context,
+                                         std::vector<WindowState> scratch = {}) const {
+        auto b = std::make_unique<Impl>(size, out, geometry, std::move(scratch));
+        b->sync_from(*this, out, context);
         return b;
+    }
+
+    std::unique_ptr<Impl> parallel_clone(SolverTelemetry& out, ParallelDfpn& context) const {
+        return parallel_clone(out, &context);
+    }
+
+    void sync_from(const Impl& src, SolverTelemetry& out, ParallelDfpn* context) {
+        stats = &out;
+        for (auto& td : three_delta) td.clear_keep_capacity();
+
+        bool synced_via_delta = false;
+        if (workspace_initialized && size == src.size &&
+            active_two_valid == src.active_two_valid &&
+            track_goal_windows == src.track_goal_windows) {
+            Moves diff;
+            for (int i = 0; i < SetWords; ++i)
+                diff.words[i] = (occupied[0].words[i] ^ src.occupied[0].words[i]) |
+                                (occupied[1].words[i] ^ src.occupied[1].words[i]);
+            const int changed = diff.count();
+            if (changed <= 12) {
+                delta_full_play = false;
+                d4_active = false;
+                for (int m; (m = diff.pop()) >= 0;) {
+                    const int8_t old_stone = grid[m];
+                    const int8_t new_stone = src.grid[m];
+                    if (old_stone) change(m, old_stone == -1, false, false);
+                    if (new_stone) change(m, new_stone == -1, true, false);
+                }
+                synced_via_delta = true;
+                ++out.workspace_delta_syncs;
+            }
+        }
+        if (!synced_via_delta) {
+            windows.state.assign(src.windows.state.begin(), src.windows.state.end());
+            grid = src.grid;
+            legal = src.legal;
+            dead_cells = src.dead_cells;
+            live_window_count = src.live_window_count;
+            occupied = src.occupied;
+            completed = src.completed;
+            live_windows = src.live_windows;
+            moves = src.moves;
+            open_windows = src.open_windows;
+            goal_windows = src.goal_windows;
+            track_goal_windows = src.track_goal_windows;
+            counts = src.counts;
+            endpoint_refs = src.endpoint_refs;
+            endpoint_bits = src.endpoint_bits;
+            double_fours = src.double_fours;
+            line_bits = src.line_bits;
+            active_two = src.active_two;
+            active_two_valid = src.active_two_valid;
+            line_live_threes = src.line_live_threes;
+            dirty_line_threes = src.dirty_line_threes;
+            line_three_tracking = src.line_three_tracking;
+            hash = src.hash;
+            hash2 = src.hash2;
+            workspace_initialized = true;
+        }
+        delta_full_play = src.delta_full_play;
+        d4_active = src.d4_active;
+        if (d4_active) {
+            hash_d4 = src.hash_d4;
+            hash2_d4 = src.hash2_d4;
+        }
+        deadline = src.deadline;
+        hard_deadline = src.hard_deadline;
+        phase_node_limit = src.phase_node_limit;
+        total_node_budget = src.total_node_budget;
+        root_cap = src.root_cap;
+        dfpn_epoch = src.dfpn_epoch;
+        dfpn_slot_mask = src.dfpn_slot_mask;
+        ledger = src.ledger;
+        full_probe_time = src.full_probe_time;
+        full_probe_nodes = src.full_probe_nodes;
+        full_probe_tried.fill(0);
+        // Share root's read-only VCT disproof bank instead of copying ~250 KB per worker.
+        shared_vct_disproofs = (src.has_vct_disproofs && !src.vct_disproof_bank.empty())
+            ? &src.vct_disproof_bank : nullptr;
+        has_vct_disproofs = shared_vct_disproofs != nullptr;
+        shared_certificate_table = nullptr;
+        dfpn_helper = context != nullptr;
+        dfpn_urgent = false;
+        dfpn_progress = 0;
+        search_start = src.search_start;
+        search_budget_time = src.search_budget_time;
+        parallel_dfpn = context;
+        stopped = false;
+        dfpn_credit = 0;
+        dfpn_exit = detail::DfpnExit::Continue;
+        dfpn_slice_end = UINT64_MAX;
+        dfpn_attempt = 0;
+        dfpn_attempt_sequence = 0;
+        dfpn_attempt_nodes = 0;
+        if (context && context->marginal_drba) dfpn_survival.load_prior(context->survival_baseline);
+        else dfpn_survival = {};
+        pruner_bandit.decay();
+        reset_forecasts();
+        lemma_attempts_remaining = 0;
+        proof_guide = {};
+        guide_evaluations = 0;
     }
 
     std::span<const Link> links(int move) const {
@@ -814,8 +1405,13 @@ struct GeniusPastimeSolver::Impl {
         int move;
         int player;
         ScopedMove(Impl& board, int move, int player)
-            : board(board), move(move), player(player) { board.change(move, player, true); }
-        ~ScopedMove() { board.change(move, player, false); }
+            : board(board), move(move), player(player) {
+            board.change(move, player, true);
+
+        }
+        ~ScopedMove() {
+            board.change(move, player, false);
+        }
     };
 
     bool take_parallel_credit() {
@@ -827,10 +1423,39 @@ struct GeniusPastimeSolver::Impl {
 
     bool tick(int depth_val) {
         if (stopped) return false;
-        if (stats->total_nodes >= phase_node_limit || stats->total_nodes >= total_node_budget ||
-            ((stats->total_nodes & (parallel_dfpn ? 15u : 63u)) == 0 && Clock::now() >= deadline) ||
-            (parallel_dfpn && (parallel_dfpn->finished.load(std::memory_order_relaxed) ||
-                               !take_parallel_credit()))) {
+        auto reason = detail::DfpnExit::Continue;
+        if (stats->total_nodes >= phase_node_limit || stats->total_nodes >= total_node_budget)
+            reason = detail::DfpnExit::NodeLimit;
+        else if ((stats->total_nodes & (parallel_dfpn ? 15u : 63u)) == 0) {
+            const auto now = Clock::now();
+            const auto time_left = deadline - now;
+            if (time_left <= Clock::duration::zero()) reason = detail::DfpnExit::Deadline;
+            if (parallel_dfpn && search_budget_time > Clock::duration::zero()) {
+                const auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(now - search_start).count();
+                const auto total_us = std::max<int64_t>(1, std::chrono::duration_cast<std::chrono::microseconds>(search_budget_time).count());
+                const uint8_t t_prog = uint8_t(std::clamp<int64_t>((elapsed_us * 64) / total_us, 0, 64));
+                const uint64_t used_n = parallel_dfpn->nodes.load(std::memory_order_relaxed);
+                const uint8_t n_prog = parallel_dfpn->node_limit > 0
+                    ? uint8_t(std::min<uint64_t>(64u, (used_n * 64u) / parallel_dfpn->node_limit)) : 0u;
+                dfpn_progress = std::max(t_prog, n_prog);
+                dfpn_urgent = dfpn_progress >= 54u || time_left < std::chrono::milliseconds(2);
+            } else {
+                dfpn_urgent = time_left < std::chrono::milliseconds(2);
+            }
+        }
+        if (reason != detail::DfpnExit::Continue) {
+            dfpn_exit = reason;
+            stopped = true;
+            return false;
+        }
+        if (parallel_dfpn && parallel_dfpn->finished.load(std::memory_order_relaxed))
+            reason = detail::DfpnExit::Finished;
+        else if (stats->total_nodes >= dfpn_slice_end)
+            reason = detail::DfpnExit::Yield;
+        else if (parallel_dfpn && !take_parallel_credit())
+            reason = detail::DfpnExit::NodeLimit;
+        if (reason != detail::DfpnExit::Continue) {
+            dfpn_exit = reason;
             stopped = true;
             return false;
         }
@@ -901,10 +1526,12 @@ struct GeniusPastimeSolver::Impl {
 
     // The wider VCT footprint is also an ordering hint.
     bool probe_vct_move_disproof(int p, AttackMode mode, int move, const Moves& cur_threats) {
-        if (!has_vct_disproofs || !moves[1 - p][2].empty() || vct_disproof_bank.empty()) return false;
+        if (!has_vct_disproofs || !moves[1 - p][2].empty()) return false;
+        const auto& bank = shared_vct_disproofs ? *shared_vct_disproofs : vct_disproof_bank;
+        if (bank.empty()) return false;
         ++stats->local_disproof_lookups;
         const uint8_t m_code = static_cast<uint8_t>(mode);
-        for (const auto& entry : vct_disproof_bank[move].entries) {
+        for (const auto& entry : bank[move].entries) {
             if (!entry.valid || entry.attacker != p || entry.limit < m_code) continue;
             if (!entry.def_in_zone.subset_of(occupied[1 - p])) continue;
             if (!occupied[p].masked_subset_of(entry.zone, entry.att_in_zone)) continue;
@@ -916,7 +1543,7 @@ struct GeniusPastimeSolver::Impl {
     }
 
     void learn_vct_move_disproof(int p, AttackMode mode, int move, const Moves& touched, const Moves& root_threats) {
-        if (touched.empty()) return;
+        if (touched.empty() || shared_vct_disproofs || parallel_dfpn) return;
         if (vct_disproof_bank.empty()) vct_disproof_bank.resize(cells);
         Moves z2 = five_window_closure(five_window_closure(touched));
         Moves att_z = occupied[p];
@@ -1711,6 +2338,7 @@ struct GeniusPastimeSolver::Impl {
 
     ComponentEsResult component_es_horizon_free(int attacker, bool attack_turn);
 
+    bool exact_pairing_disproof(int attacker);
     bool horizon_free_pairing_disproof(int attacker, bool attack_turn);
 
     // 范式二：有限地平线 (t = 3, 4) 连通分量 Erdős-Selfridge 势能分解与精确 OR 选点压缩
@@ -1886,8 +2514,8 @@ struct GeniusPastimeSolver::Impl {
     bool probe_semantic_disproof(int p, int remaining, bool attack_turn, int inert_count,
                                  const Moves& active_dom, const std::vector<Moves>& att_ac,
                                  const std::vector<Moves>& def_ac) {
-        if (!has_semantic_cache) return false;
-        for (const auto& e : semantic_cache) {
+        if (!has_semantic_cache || !cold_root) return false;
+        for (const auto& e : cold_root->semantic_cache) {
             if (!e.valid || e.attacker != p || e.attack_turn != attack_turn || e.remaining != remaining)
                 continue;
             // The physical cell labels are the explicit bijection on the active domain.
@@ -1924,7 +2552,8 @@ struct GeniusPastimeSolver::Impl {
                                  const Moves& active_dom, std::vector<Moves> att_ac,
                                  std::vector<Moves> def_ac) {
         if (att_ac.size() > 32 || def_ac.size() > 32) return;
-        semantic_cache[semantic_next++ % SemanticCacheSize] = {
+        auto& c = cold();
+        c.semantic_cache[c.semantic_next++ % SemanticCacheSize] = {
             p, remaining, inert_count, attack_turn, true, active_dom, std::move(att_ac), std::move(def_ac)
         };
         has_semantic_cache = true;
@@ -2003,6 +2632,11 @@ struct GeniusPastimeSolver::Impl {
         if (frame & 4) col = size - 1 - col;
         return row * size + col;
     }
+
+    std::pair<std::array<Moves, 2>, uint8_t> canonical_board() const;
+    Proof transform_certificate(const Proof& proof, int from, int to) const;
+    Proof find_root_certificate(int player, int remaining, int free) const;
+    void remember_root_certificate(int player, int free, const Proof& proof);
 
     Moves distinct_attacks(Moves candidates) const {
         if (candidates.count() < 2) return candidates;
@@ -2303,11 +2937,19 @@ struct GeniusPastimeSolver::Impl {
     Proof certify_sibling_zone(const Proof& source, int attacker, int horizon,
                                Moves& support, unsigned& quota, Clock::time_point cutoff);
 
+    uint64_t support_key(int attacker, AttackMode mode) const {
+        return hash ^ mix(0x70f12u + 2 * static_cast<int>(mode) + attacker);
+    }
+
+    static uint64_t support_fingerprint(uint64_t key) {
+        return uint64_t(1) << (key >> 58);
+    }
+
     std::optional<SupportPlan> support_plan(int attacker, int remaining, AttackMode mode);
 
     bool publish_support_plan(int attacker, int remaining, AttackMode mode, const Moves& replies, const Proof& proof) {
         const uint8_t tag = uint8_t(2*static_cast<int>(mode)+attacker);
-        const uint64_t key = hash ^ mix(0x70f12u+tag);
+        const uint64_t key = support_key(attacker, mode);
         auto write = [&](SupportPlans& plans, size_t capacity) {
             // Retain all plans used by the search until extraction. Full
             // capacity disables new reductions; it cannot invalidate old ones.
@@ -2323,7 +2965,13 @@ struct GeniusPastimeSolver::Impl {
         if (!ledger) return write(support_plans,512);
         auto& shard=ledger->shards[(key>>17)&63];
         std::lock_guard lock(shard.lock);
-        return write(shard.plans,32);
+        if (!write(shard.plans,32)) return false;
+        const auto present = shard.plan_presence.load(std::memory_order_relaxed);
+        shard.plan_presence.store(present | support_fingerprint(key), std::memory_order_release);
+        if (ledger->reuse_verified)
+            shard.plan_version.store(shard.plan_version.load(std::memory_order_relaxed) + 1,
+                                     std::memory_order_release);
+        return true;
     }
 
     Proof certified_vct_zone(const Proof& candidate, int attacker, int remaining, Moves& replies) {
@@ -2344,6 +2992,11 @@ struct GeniusPastimeSolver::Impl {
     std::optional<SupportPlan> try_support_plan(int attacker, int remaining, AttackMode mode) {
         if (remaining < 6 || (moves[attacker][0].empty() && moves[attacker][1].empty())) return std::nullopt;
         if (auto cached = support_plan(attacker,remaining,mode)) return cached;
+        const bool shared_probe = adaptive_dfpn() && mode == AttackMode::Full;
+        if (shared_probe && !parallel_dfpn->probe_available()) {
+            ++stats->dfpn_probe_skips;
+            return std::nullopt;
+        }
         // The no-move probe is only a hint. The 256-node slice includes
         // nested attack() calls, and a slice miss says nothing about the game.
         const auto started = Clock::now();
@@ -2353,16 +3006,28 @@ struct GeniusPastimeSolver::Impl {
         const int saved_cap=root_cap;
         const uint64_t before=stats->total_nodes;
         uint64_t slice=256;
+        ParallelDfpn::ProbeLease shared(parallel_dfpn);
         if (mode == AttackMode::Full) {
-            if (full_probe_time <= std::chrono::microseconds(8) || !full_probe_nodes) return std::nullopt;
-            // 不混入 remaining：同一盘面在不同地平线无需重复试探
-            const auto stamp=(hash ^ mix(uint64_t(attacker) + 0x9e3779b9ULL)) | 1;
-            auto& tried=full_probe_tried[(stamp>>1)&255];
-            if (tried==stamp) return std::nullopt;
-            tried=stamp;
-            slice=std::min(slice, full_probe_nodes);
-            deadline=std::min(saved_deadline, started+std::min(full_probe_time,
-                Clock::duration(std::chrono::microseconds(72))));
+            if (shared_probe) {
+                const auto key = mix(hash ^ (uint64_t(hash2) << 32) ^ (uint64_t(attacker) << 31) ^
+                                     (uint64_t(remaining) << 1)) | 1;
+                if (!shared.acquire(key, slice)) {
+                    ++stats->dfpn_probe_skips;
+                    return std::nullopt;
+                }
+                slice = shared.nodes;
+                deadline = std::min(saved_deadline, started + std::chrono::nanoseconds(shared.nanoseconds));
+            } else {
+                if (full_probe_time <= std::chrono::microseconds(8) || !full_probe_nodes) return std::nullopt;
+                // A repeated probe is optional; its failure has no proof meaning.
+                const auto stamp=(hash ^ mix(uint64_t(attacker) + 0x9e3779b9ULL)) | 1;
+                auto& tried=full_probe_tried[(stamp>>1)&255];
+                if (tried==stamp) return std::nullopt;
+                tried=stamp;
+                slice=std::min(slice, full_probe_nodes);
+                deadline=std::min(saved_deadline, started+std::min(full_probe_time,
+                    Clock::duration(std::chrono::microseconds(72))));
+            }
         }
         ++stats->support_probe_calls;
         phase_node_limit=std::min(saved_limit,before+slice);
@@ -2387,7 +3052,9 @@ struct GeniusPastimeSolver::Impl {
         const auto cost = Clock::now() - started;
         stats->support_probe_nodes += stats->total_nodes - before;
         stats->support_probe_us += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(cost).count());
-        if (mode == AttackMode::Full) {
+        if (shared_probe) {
+            shared.settle(stats->total_nodes - before, cost);
+        } else if (mode == AttackMode::Full) {
             full_probe_time-=std::min(full_probe_time,cost);
             full_probe_nodes-=std::min(full_probe_nodes,stats->total_nodes-before);
         }
@@ -2399,11 +3066,13 @@ struct GeniusPastimeSolver::Impl {
         return proof ? support_plan(attacker,remaining,mode) : std::nullopt;
     }
 
+    using PrefetchReplies = std::function<void(std::span<const int>)>;
     template <class Prove>
     std::optional<Defense> defend_with(int attacker, int remaining, AttackMode mode, Prove prove,
                                        Moves* trace_touched = nullptr, bool was_defense = false,
                                        bool more_defenses = false,
-                                       bool certificate_only = false) {
+                                       bool certificate_only = false,
+                                       const PrefetchReplies* prefetch = nullptr) {
         const int defender = 1 - attacker;
         if (remaining < 2 || !tick(root_cap - remaining) || legal.first() < 0) return std::nullopt;
         if (moves[defender][2].first() >= 0) {
@@ -2562,6 +3231,7 @@ struct GeniusPastimeSolver::Impl {
         auto reply_order = ordered(kept, defender, true);
         if (!priority.empty())
             std::stable_partition(reply_order.begin(), reply_order.end(), [&](int m) { return priority.has(m); });
+        if (prefetch && reply_order.size() >= 12) (*prefetch)(reply_order);
         Proof shared;
         Moves transferable;
         bool zone_attempted = false;
@@ -2692,7 +3362,7 @@ struct GeniusPastimeSolver::Impl {
             const int end = std::countr_zero(unsigned(w.empty ^ link.bit));
             const bool reverse = gain > 2;
             const int frame = WindowFrames[w.direction][0] ^ (reverse ? 6 : 0);
-            auto& bucket = lemmas[lemma_bucket(w.direction, gain, end, reverse)];
+            auto& bucket = cold().lemmas[lemma_bucket(w.direction, gain, end, reverse)];
             VcfLemma entry;
             entry.length = static_cast<uint8_t>(path.size() - 2);
             for (unsigned i = 0; i < entry.length; ++i) {
@@ -2710,7 +3380,7 @@ struct GeniusPastimeSolver::Impl {
     }
 
     Proof probe_lemma(int p, int remaining, const std::vector<int>& candidates) {
-        if (!has_lemmas || remaining < 5 || lemma_attempts_remaining <= 0) return {};
+        if (!has_lemmas || !cold_root || remaining < 5 || lemma_attempts_remaining <= 0) return {};
         ++stats->local_lemma_lookups;
         int local_cap = std::min(8, lemma_attempts_remaining);
         for (const int move : candidates) {
@@ -2722,7 +3392,7 @@ struct GeniusPastimeSolver::Impl {
                 const int gain = std::countr_zero(unsigned(link.bit));
                 const int end = std::countr_zero(unsigned(w.empty ^ link.bit));
                 for (const bool reverse : {false, true}) {
-                    const auto& bucket = lemmas[lemma_bucket(w.direction, gain, end, reverse)];
+                    const auto& bucket = cold_root->lemmas[lemma_bucket(w.direction, gain, end, reverse)];
                     for (const auto& lemma : bucket.entries) {
                         if (!lemma.length || lemma.length + 2 > remaining) continue;
                         for (const int base : WindowFrames[w.direction]) {
@@ -2808,7 +3478,34 @@ struct GeniusPastimeSolver::Impl {
         std::copy_n(occupied[1].words.begin(), words, bits + words);
     }
 
-    bool dfpn_witness(uint64_t key, uint32_t check, uint8_t meta, int remaining, DfpnEntry& out) const {
+    bool matches_identity_d4(const uint64_t* bits, uint8_t frame, int move = -1, int mover = -1) const {
+        if (frame == 0) return matches_identity(bits, move, mover);
+        const auto words = identity_stride() / 2;
+        const int mapped_move = move >= 0 ? int(sym_to[frame][move]) : -1;
+        for (int p = 0; p < 2; ++p) {
+            auto canon = transform_moves(occupied[p], frame);
+            if (mapped_move >= 0 && mover == p) canon.set(mapped_move);
+            for (size_t w = 0; w < words; ++w)
+                if (bits[p * words + w] != canon.words[w]) return false;
+        }
+        return true;
+    }
+
+    void save_identity_d4(uint64_t* bits, uint8_t frame) const {
+        if (frame == 0) { save_identity(bits); return; }
+        const auto words = identity_stride() / 2;
+        const auto c0 = transform_moves(occupied[0], frame);
+        const auto c1 = transform_moves(occupied[1], frame);
+        std::copy_n(c0.words.begin(), words, bits);
+        std::copy_n(c1.words.begin(), words, bits + words);
+    }
+
+    std::array<Moves, 2> canonical_occupied(uint8_t frame) const {
+        if (frame == 0) return occupied;
+        return {transform_moves(occupied[0], frame), transform_moves(occupied[1], frame)};
+    }
+
+    bool dfpn_witness(uint64_t key, uint32_t check, uint8_t meta, int remaining, DfpnEntry& out, uint8_t frame = 0) const {
         if (ledger) {
             auto& shard = ledger->shards[(key >> 17) & 63];
             std::lock_guard guard(shard.lock);
@@ -2816,33 +3513,58 @@ struct GeniusPastimeSolver::Impl {
             if (it != shard.wins.end()) {
                 const auto& w = it->second;
                 if (w.entry.epoch == dfpn_epoch && w.entry.check == check && w.entry.meta == meta &&
-                    w.entry.proved_plies <= remaining && w.stones == occupied) {
+                    w.entry.proved_plies <= remaining && w.stones == canonical_occupied(frame)) {
                     out = w.entry;
+                    if (frame != 0 && out.best_move >= 0) out.best_move = int16_t(sym_from[frame][out.best_move]);
                     return true;
                 }
             }
         }
-        return dfpn_lookup(key, check, meta, remaining, out) && out.pn == 0;
+        return dfpn_lookup(key, check, meta, remaining, out, false, -1, -1, false, frame) && out.pn == 0;
+    }
+
+    Proof cached_certificate(uint64_t key, uint32_t check, uint8_t meta, int remaining,
+                             const Proof& proposed = {}, uint8_t frame = 0) {
+        if (!ledger || !ledger->reuse_verified) return {};
+        auto& shard = ledger->shards[(key >> 17) & 63];
+        std::lock_guard guard(shard.lock);
+        const auto it = shard.wins.find(key);
+        if (it == shard.wins.end()) return {};
+        auto& entry = it->second;
+        if (entry.entry.epoch != dfpn_epoch || entry.entry.check != check ||
+            entry.entry.meta != meta || entry.stones != canonical_occupied(frame)) return {};
+        if (proposed && (!entry.verified || proposed->depth < entry.verified->depth)) {
+            entry.verified = proposed;
+            entry.verified_frame = frame;
+        }
+        if (!entry.verified || entry.verified->depth > remaining) return {};
+        if (entry.verified_frame == frame) return entry.verified;
+        return transform_certificate(entry.verified, entry.verified_frame, frame);
     }
 
     void dfpn_store(uint64_t key, uint32_t check, uint8_t meta, int remaining, uint32_t pn, uint32_t dn,
                     int best_move, bool hit_cap, bool used_defense = false, int proved_plies = 0,
-                    bool exact_disproof = false) {
+                    bool exact_disproof = false, uint8_t frame = 0) {
         // Never cache a win unless its bound fits this search and the storage type.
         if (remaining < 0 || remaining > MaxCells ||
             (pn == 0 && (proved_plies < 1 || proved_plies > remaining))) return;
+        const int16_t stored_move = (best_move >= 0 && frame != 0)
+            ? int16_t(sym_to[frame][best_move]) : int16_t(best_move);
         // Commit successful OR witnesses separately from recyclable PN/DN entries.
         // Allocation is bounded by the search clock/node cap; read only for replay.
         if (ledger && pn == 0 && best_move >= 0 && (meta & 0x20u)) {
+            const auto canon_occ = canonical_occupied(frame);
             auto& shard = ledger->shards[(key >> 17) & 63];
             std::lock_guard lock(shard.lock);
             auto [it, fresh] = shard.wins.try_emplace(key);
             auto& w = it->second.entry;
             if (fresh || w.epoch != dfpn_epoch || w.check != check || w.meta != meta ||
-                it->second.stones != occupied || w.proved_plies > proved_plies) {
-                it->second.stones = occupied;
+                it->second.stones != canon_occ || w.proved_plies > proved_plies) {
+                if (it->second.stones != canon_occ || w.epoch != dfpn_epoch || w.check != check || w.meta != meta)
+                    it->second.verified.reset();
+                it->second.stones = canon_occ;
                 w.key = key; w.check = check; w.meta = meta; w.epoch = dfpn_epoch;
-                w.best_move = int16_t(best_move); w.pn = 0; w.dn = INF_PN;
+                w.best_move = stored_move; w.pn = 0; w.dn = INF_PN;
                 w.proved_plies = uint16_t(proved_plies);
                 w.flags = uint8_t(used_defense) << 1;
             }
@@ -2862,7 +3584,8 @@ struct GeniusPastimeSolver::Impl {
             constexpr unsigned tier = MaxCells + 1;
             if (e.epoch != dfpn_epoch) return 0u;
             // Horizon is a coverage/order hint, not a measure of spent CPU.
-            if (e.pn != 0 && e.dn != 0) return tier + e.horizon;
+            if (e.pn != 0 && e.dn != 0)
+                return tier + (adaptive_dfpn() ? std::min<unsigned>(MaxCells, e.effort) : e.horizon);
             if (e.pn == 0) return 5 * tier + (MaxCells - e.proved_plies);
             if (!(e.flags & 4u)) return 2 * tier + e.horizon;
             if (e.flags & 1u) return 3 * tier + e.horizon;
@@ -2873,12 +3596,18 @@ struct GeniusPastimeSolver::Impl {
                             rank(table[home]) <= rank(table[peer]) ? home : peer;
         auto& e = table[slot];
         auto* identity = identities.data() + slot * identity_stride();
+        const bool provisional = pn != 0 && dn != 0;
+        const uint16_t effort = adaptive_dfpn() ? uint16_t(std::min<uint64_t>(
+            UINT16_MAX, stats->total_nodes - dfpn_attempt_nodes + 1)) : 0;
+        if (adaptive_dfpn() && provisional && same(e) && e.pn && e.dn && e.horizon == remaining &&
+            dfpn_attempt < parallel_dfpn->attempt_stamps[slot] && effort <= e.effort) return;
+
         const uint16_t horizon = uint16_t(remaining);
         const uint16_t stored_depth = uint16_t(proved_plies);
-        if (same(e) && ((e.pn != 0 && e.dn != 0) || matches_identity(identity))) {
+        if (same(e) && ((e.pn != 0 && e.dn != 0) || matches_identity_d4(identity, frame))) {
             const uint8_t flags=uint8_t(hit_cap)|(uint8_t(used_defense)<<1)|(uint8_t(exact_disproof)<<2);
             if (e.pn==pn && e.dn==dn && e.flags==flags && e.horizon==horizon &&
-                e.best_move==best_move && e.proved_plies==(pn==0?stored_depth:0))
+                e.best_move==stored_move && e.proved_plies==(pn==0?stored_depth:0))
                 return;
             // Never overwrite a proven win with a non-win or a longer proof.
             if (e.pn == 0) {
@@ -2893,25 +3622,42 @@ struct GeniusPastimeSolver::Impl {
         e.check = check;
         e.pn = pn;
         e.dn = dn;
-        e.best_move = int16_t(best_move);
+        e.best_move = stored_move;
         e.epoch = dfpn_epoch;
         e.meta = meta;
         e.flags = uint8_t(hit_cap) | (uint8_t(used_defense) << 1) | (uint8_t(exact_disproof) << 2);
         e.horizon = horizon;
         e.proved_plies = pn == 0 ? stored_depth : 0;
-        if (pn == 0 || dn == 0) save_identity(identity);
+        e.effort = effort;
+        if (adaptive_dfpn()) parallel_dfpn->attempt_stamps[slot] = dfpn_attempt;
+        if (pn == 0 || dn == 0) save_identity_d4(identity, frame);
         if (parallel_dfpn) parallel_dfpn->publish(slot, key, pn == 0 || dn == 0, remaining);
     }
 
     bool dfpn_lookup(uint64_t key, uint32_t check, uint8_t meta, int remaining, DfpnEntry& out, bool hint_checked=false,
-                     int move=-1, int mover=-1) const {
+                     int move=-1, int mover=-1, bool stripe_held=false, uint8_t frame=0) const {
+        if (d4_active && frame != 0) ++stats->d4_tt_lookups;
         std::unique_lock<ParallelDfpn::Stripe> guard;
+        Forecast* forecast = nullptr;
+        if (adaptive_dfpn()) {
+            forecast = &dfpn_forecasts[(key ^ (key >> 32)) & (dfpn_forecasts.size() - 1)];
+            const auto& entry = forecast->entry;
+            if (forecast->generation == dfpn_forecast_gen && entry.epoch == dfpn_epoch &&
+                entry.key == key && entry.check == check && entry.meta == meta &&
+                entry.horizon == remaining && forecast->revision == parallel_dfpn->changed(key)) {
+                out = entry;
+                if (frame != 0 && out.best_move >= 0) out.best_move = int16_t(sym_from[frame][out.best_move]);
+                if (d4_active && frame != 0) ++stats->d4_tt_hits;
+                return true;
+            }
+        }
         if (parallel_dfpn) {
             if (!hint_checked && !parallel_dfpn->possibly_cached(key, false)) return false;
             ++stats->dfpn_shared_reads;
-            guard = std::unique_lock<ParallelDfpn::Stripe>(parallel_dfpn->lock(key));
+            if (!stripe_held) guard = std::unique_lock<ParallelDfpn::Stripe>(parallel_dfpn->lock(key));
         }
-        const auto& table = parallel_dfpn ? parallel_dfpn->table : dfpn_table;
+        const auto& table = parallel_dfpn ? parallel_dfpn->table :
+                            shared_certificate_table ? shared_certificate_table->dfpn_table : dfpn_table;
         size_t slot = (key & dfpn_slot_mask);
         const auto matches = [&](const DfpnEntry& e) {
             return e.epoch == dfpn_epoch && e.key == key && e.check == check && e.meta == meta;
@@ -2922,8 +3668,9 @@ struct GeniusPastimeSolver::Impl {
         }
         const auto& e = table[slot];
         if (e.pn == 0 || e.dn == 0) {
-            const auto& recorded = parallel_dfpn ? parallel_dfpn->identities : dfpn_identities;
-            if (!matches_identity(recorded.data() + slot * identity_stride(), move, mover))
+            const auto& recorded = parallel_dfpn ? parallel_dfpn->identities :
+                                    shared_certificate_table ? shared_certificate_table->dfpn_identities : dfpn_identities;
+            if (!matches_identity_d4(recorded.data() + slot * identity_stride(), frame, move, mover))
                 return false;
         }
         if (e.pn == 0) {
@@ -2936,8 +3683,77 @@ struct GeniusPastimeSolver::Impl {
             return false;
         }
         if (parallel_dfpn) ++stats->dfpn_shared_hits;
+        if (d4_active && frame != 0) ++stats->d4_tt_hits;
+        if (forecast && e.pn && e.dn) {
+            forecast->entry = e;
+            forecast->generation = dfpn_forecast_gen;
+            forecast->revision = parallel_dfpn->changed(key);
+        }
         out = e;
+        if (frame != 0 && out.best_move >= 0) out.best_move = int16_t(sym_from[frame][out.best_move]);
         return true;
+    }
+
+    template<bool ProofAxis, typename MoveAt>
+    void refresh_dfpn_children(DfpnChildren<DfpnChildState>& children, int remaining,
+                               unsigned mover, MoveAt move_at, detail::DfpnDelta<INF_PN>& delta,
+                               bool& used_tt, bool terminal_only) {
+        DfpnColumn<ProofAxis ? &DfpnChildState::pn : &DfpnChildState::dn> first{children};
+        DfpnColumn<ProofAxis ? &DfpnChildState::dn : &DfpnChildState::pn> second{children};
+        DfpnColumn<&DfpnChildState::cap> cap{children};
+        auto refresh = [&](unsigned i, bool stripe_held) {
+            auto& row = children[i];
+            DfpnEntry entry;
+            if (!dfpn_lookup(row.key, row.check, row.meta, remaining, entry, true, move_at(i), mover, stripe_held, row.frame))
+                return;
+            if (entry.pn && entry.dn && (terminal_only || entry.effort < row.effort)) return;
+            row.effort = entry.effort;
+            if (entry.pn == row.pn && entry.dn == row.dn &&
+                row.depth == entry.proved_plies && row.cap == (entry.flags & 1u)) return;
+            row.depth = entry.proved_plies;
+            delta.replace(i, ProofAxis ? entry.pn : entry.dn, ProofAxis ? entry.dn : entry.pn,
+                          (entry.flags & 1u) != 0, first, second, cap);
+            used_tt |= entry.dn == 0;
+            ++stats->dfpn_shared_refreshes;
+        };
+        // Wide scans can contain several TT groups protected by the same
+        // stripe. Small scans and individual misses keep the direct path.
+        constexpr unsigned stride = 1024;
+        static_assert(MaxCells < stride);
+        std::array<unsigned, MaxCells> requests;
+        unsigned size = 0;
+        const bool batch = children.size() >= 32 && !terminal_only;
+        for (unsigned i = 0; i < children.size(); ++i) {
+            auto& row = children[i];
+            if (!row.pn || !row.dn) continue;
+            const auto revision = parallel_dfpn->changed(row.key);
+            if (revision == row.revision) continue;
+            if (!terminal_only) row.revision = revision;
+            if (!parallel_dfpn->possibly_cached(row.key, terminal_only)) continue;
+            if (batch) requests[size++] = unsigned(parallel_dfpn->stripe_index(row.key)) * stride + i;
+            else refresh(i, false);
+        }
+        std::sort(requests.begin(), requests.begin() + size);
+        for (unsigned first = 0; first < size;) {
+            const unsigned stripe = requests[first] / stride;
+            unsigned last = first + 1;
+            while (last < size && requests[last] / stride == stripe) ++last;
+            if (last == first + 1) refresh(requests[first] % stride, false);
+            else {
+                std::lock_guard guard(parallel_dfpn->stripes[stripe]);
+                for (unsigned i = first; i < last; ++i) refresh(requests[i] % stride, true);
+            }
+            first = last;
+        }
+    }
+
+    DfpnResult yield_dfpn(uint64_t key, uint32_t check, uint8_t meta, int remaining,
+                          uint32_t pn, uint32_t dn, int move, bool used_defense = false, uint8_t frame = 0) {
+        if (dfpn_exit != detail::DfpnExit::Yield) return {1, 1, move, true, true, used_defense};
+        pn = std::clamp(pn, 1u, INF_PN - 1);
+        dn = std::clamp(dn, 1u, INF_PN - 1);
+        dfpn_store(key, check, meta, remaining, pn, dn, move, false, used_defense, 0, false, frame);
+        return {pn, dn, move, false, true, used_defense, 0, true};
     }
 
     // Unary DFPN identity: both aggregates equal the only explicit child
@@ -2945,7 +3761,7 @@ struct GeniusPastimeSolver::Impl {
     DfpnResult dfpn_unary(int attacker,int depth,int max_ply,AttackMode mode,
                          uint32_t th_pn,uint32_t th_dn,int def_budget,
                          uint64_t key,uint32_t check,uint8_t meta,int move,bool is_or,int omitted_win_plies,
-                         Moves* touched_out);
+                         Moves* touched_out, uint8_t frame = 0);
 
     // The immutable parent state determines the order. Allocate/sort
     // only when the bucket actually receives its first expansion.
@@ -2959,12 +3775,6 @@ struct GeniusPastimeSolver::Impl {
             remaining.clear(m);
             return m;
         }
-    };
-
-    struct DfpnCandidate {
-        int move;
-        uint32_t init_pn, init_dn;
-        bool is_defense;
     };
 
     struct DfpnOrFrame {
@@ -2982,6 +3792,16 @@ struct GeniusPastimeSolver::Impl {
     SearchFrames<DfpnOrFrame> dfpn_or_frames;
     SearchFrames<DfpnAndFrame> dfpn_and_frames;
 
+    DfpnResult dfpn_forced_line(int attacker, int depth, int max_ply,
+                                uint32_t th_pn, uint32_t th_dn, bool is_or);
+    int dfpn_forced_reply(int attacker, int remaining, bool is_or) const {
+        if (remaining < (is_or ? 3 : 2)) return -1;
+        const int mover = is_or ? attacker : 1 - attacker;
+        const auto& checks = moves[1 - mover][2];
+        if (checks.multiple() || !moves[mover][2].empty()) return -1;
+        return checks.first();
+    }
+
     DfpnResult dfpn_or(int attacker, int depth, int max_ply, AttackMode mode,
                        uint32_t th_pn, uint32_t th_dn, int def_budget = 0,
                        Moves* touched_out = nullptr);
@@ -2991,7 +3811,8 @@ struct GeniusPastimeSolver::Impl {
                         bool was_defense = false, Moves* touched_out = nullptr);
 
     // 100% Collision-Free On-Board Proof Extraction & Verification after df-pn+ proves pn == 0
-    Proof extract_dfpn_proof(int attacker, int depth, int max_ply, AttackMode mode, int def_budget = 0);
+    Proof extract_dfpn_proof(int attacker, int depth, int max_ply, AttackMode mode, int def_budget = 0,
+                            bool parallel_certify = false);
 
     void next_dfpn_epoch() {
         support_plans.clear();
@@ -3004,7 +3825,8 @@ struct GeniusPastimeSolver::Impl {
     Proof run_dfpn(int attacker, int max_ply, AttackMode mode, int def_budget = 0, bool bump_epoch = false,
                    bool* root_exact_disproof = nullptr);
 
-    Proof run_full_dfpn_parallel(int attacker, int max_ply, int count, bool* root_exact_disproof = nullptr);
+    Proof run_full_dfpn_parallel(int attacker, int max_ply, int count, bool* root_exact_disproof = nullptr,
+                                 bool allow_adaptive = true);
 
     // Exact geometric classes for ParallelCandidates
     struct Classes {

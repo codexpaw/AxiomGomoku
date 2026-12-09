@@ -137,6 +137,12 @@ PYBIND11_MODULE(genius_tss_ext, m) {
         .def_readonly("default_killer_move", &ProofNode::default_killer_move)
         .def_readonly("depth", &ProofNode::depth)
         .def_readonly("tag", &ProofNode::tag)
+        .def("branches", [](const ProofNode& node) {
+            py::list aliases;
+            for (const auto& alias : node.aliases)
+                aliases.append(py::make_tuple(alias.move, alias.response_index));
+            return py::make_tuple(node.responses, std::move(aliases));
+        })
         .def("to_dict", &proof_dict, py::arg("board_size") = 15);
 
     py::class_<TSSResult>(m, "TSSResult", py::module_local())
@@ -170,6 +176,20 @@ PYBIND11_MODULE(genius_tss_ext, m) {
         .def_readonly("local_disproof_learned", &SolverTelemetry::local_disproof_learned)
         .def_readonly("local_disproof_hits", &SolverTelemetry::local_disproof_hits)
         .def_readonly("dfpn_nodes", &SolverTelemetry::dfpn_nodes)
+        .def_readonly("extract_misses", &SolverTelemetry::extract_misses)
+        .def_readonly("raw_roots", &SolverTelemetry::raw_roots)
+        .def_readonly("dfpn_returned_credit", &SolverTelemetry::dfpn_returned_credit)
+        .def_readonly("dfpn_probe_skips", &SolverTelemetry::dfpn_probe_skips)
+        .def_readonly("dfpn_shared_refreshes", &SolverTelemetry::dfpn_shared_refreshes)
+        .def_readonly("dfpn_yields", &SolverTelemetry::dfpn_yields)
+        .def_readonly("dfpn_forced_steps", &SolverTelemetry::dfpn_forced_steps)
+        .def_readonly("dfpn_symmetric_proofs", &SolverTelemetry::dfpn_symmetric_proofs)
+        .def_readonly("dfpn_parallel_certificates", &SolverTelemetry::dfpn_parallel_certificates)
+        .def_readonly("dfpn_speculations", &SolverTelemetry::dfpn_speculations)
+        .def_readonly("dfpn_shared_reservations", &SolverTelemetry::dfpn_shared_reservations)
+        .def_readonly("dfpn_shared_writes", &SolverTelemetry::dfpn_shared_writes)
+        .def_readonly("dfpn_shared_hits", &SolverTelemetry::dfpn_shared_hits)
+        .def_readonly("dfpn_shared_reads", &SolverTelemetry::dfpn_shared_reads)
         .def_readonly("dfpn_proofs", &SolverTelemetry::dfpn_proofs)
         .def_readonly("dfpn_root_wins", &SolverTelemetry::dfpn_root_wins)
         .def_readonly("exact_proof_hits", &SolverTelemetry::exact_proof_hits)
@@ -218,6 +238,12 @@ PYBIND11_MODULE(genius_tss_ext, m) {
         .def_readonly("component_potential_prunes", &SolverTelemetry::component_potential_prunes)
         .def_readonly("component_gains_pruned", &SolverTelemetry::component_gains_pruned)
         .def_readonly("vcf_zone_extensions", &SolverTelemetry::vcf_zone_extensions)
+        .def_readonly("parallel_setup_us", &SolverTelemetry::parallel_setup_us)
+        .def_readonly("workspace_reuses", &SolverTelemetry::workspace_reuses)
+        .def_readonly("workspace_delta_syncs", &SolverTelemetry::workspace_delta_syncs)
+        .def_readonly("pruner_skips", &SolverTelemetry::pruner_skips)
+        .def_readonly("d4_tt_lookups", &SolverTelemetry::d4_tt_lookups)
+        .def_readonly("d4_tt_hits", &SolverTelemetry::d4_tt_hits)
         .def_readonly("exhaustive_plies", &SolverTelemetry::exhaustive_plies);
 
     py::class_<PythonSolver>(m, "GeniusPastimeSolver", py::module_local())

@@ -84,7 +84,7 @@ class GomokuTrainer:
         full_search_prob: float = 0.10,
         warmup_samples: int = 1024,
         source_mode: str = "auto",
-        eval_device: str = "cpu",
+        eval_device: Optional[str] = None,
         eval_champ_games: int = 40,
         eval_bot_games: int = 40,
         eval_board_size: Optional[int] = None,
@@ -113,7 +113,7 @@ class GomokuTrainer:
         self.full_search_prob = full_search_prob
         self.warmup_samples = warmup_samples
         self.source_mode = source_mode
-        self.eval_device = torch.device(eval_device)
+        self.eval_device = torch.device(eval_device if eval_device is not None else ("cuda" if torch.cuda.is_available() else "cpu"))
         self.save_dir.mkdir(parents=True, exist_ok=True)
         if isinstance(device, str):
             self.device = torch.device(device)

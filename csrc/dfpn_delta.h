@@ -30,6 +30,15 @@ public:
     struct Summary { int best; uint32_t first,second; uint64_t sum; bool any_cap; };
 
     template<class A,class B,class C>
+    void rebuild(A& a,B& b,C& cap) {
+        total = 0; caps = 0; first = second = None; valid = false;
+        for (unsigned i = 0; i < a.size(); ++i) {
+            total += b[i];
+            caps += bool(cap[i]);
+        }
+    }
+
+    template<class A,class B,class C>
     void sync_append(A& a,B& b,C& cap) {
         const auto i=a.size()-1;
         total+=b[i]; caps+=bool(cap[i]);

@@ -774,6 +774,31 @@ auto GeniusPastimeSolver::Impl::dfpn_or(int attacker, int depth, int max_ply, At
         if (depth + 2 >= max_ply) {
             return {INF_PN, 0, -1, true, false, false};
         }
+        // In full play with precisely two attacker turns left, an immediate
+        // five was checked above. A single completion after the first move
+        // can be covered by the defender (or the defender may win sooner).
+        // If defense was forced, it must itself create two completions.
+        // Keep this failure horizon-scoped; a longer winning plan may exist.
+        if (mode == AttackMode::Full && remaining <= 4) {
+            auto wins = double_fours[attacker];
+            if (checks.first() >= 0) {
+                wins = {};
+                if (double_fours[attacker].has(checks.first())) wins.set(checks.first());
+            }
+            const int m = wins.first();
+            if (m < 0) {
+                ++stats->horizon_prunes;
+                dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, true, false, 0, true, d4_frame);
+                return {INF_PN, 0, -1, true, false, false};
+            }
+            dfpn_store(key, check, meta, remaining, 0, INF_PN, m, false, false, 3, false, d4_frame);
+            return {0, INF_PN, m, false, false, false, 3};
+        }
+        if (mode == AttackMode::Full && checks.empty() && !double_fours[attacker].empty()) {
+            const int m = double_fours[attacker].first();
+            dfpn_store(key, check, meta, remaining, 0, INF_PN, m, false, false, 3, false, d4_frame);
+            return {0, INF_PN, m, false, false, false, 3};
+        }
         if (legal == dead_cells) {
             stats->dead_cell_prunes += legal.count();
             dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, false, false, 0, true, d4_frame);
@@ -792,6 +817,8 @@ auto GeniusPastimeSolver::Impl::dfpn_or(int attacker, int depth, int max_ply, At
         bool quiet_unclassified = false;
         bool defender_fork_projection = false;
         const int forced = checks.first();
+        const int cone_turns = (remaining + 1) / 2;
+        const bool full_cone = mode == AttackMode::Full && cone_turns <= 5;
         const bool limited = remaining <= 6 && mode != AttackMode::Full;
         const bool apply_comp_filter_init = false;
         bool apply_comp_filter = apply_comp_filter_init;
@@ -829,6 +856,10 @@ auto GeniusPastimeSolver::Impl::dfpn_or(int attacker, int depth, int max_ply, At
                 return hit;
             };
 
+            if (certify_no_win(attacker, remaining, /*attack_turn=*/true)) {
+                dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, true, false, 0, true, d4_frame);
+                return {INF_PN, 0, -1, true, false, false};
+            }
             // Group A (horizon-free): dynamically order pairing vs component ES by utility.
             const bool can_pair = live_windows[attacker] <= 20 && legal_n <= 36;
             const bool can_es_comp = live_windows[attacker] <= 160 && legal_n <= 64;
@@ -853,10 +884,6 @@ auto GeniusPastimeSolver::Impl::dfpn_or(int attacker, int depth, int max_ply, At
             }
 
             // Group B (horizon-bounded): cheap potential first, then utility-ordered heavy pruners.
-            if (certify_no_win(attacker, remaining, /*attack_turn=*/true)) {
-                dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, true, false, 0, true, d4_frame);
-                return {INF_PN, 0, -1, true, false, false};
-            }
             const int att_turns = (remaining + 1) / 2;
             const bool can_three = att_turns == 3 && eligible_windows(attacker, 0) <= ThreeGoalCapacity;
             const bool can_cpot = att_turns == 3 || att_turns == 4;
@@ -933,7 +960,8 @@ auto GeniusPastimeSolver::Impl::dfpn_or(int attacker, int depth, int max_ply, At
         pending_sleep_count = pending_defense_count = pending_quiet_count = pending_att_dead_count = 0;
         quiet_unclassified = false;
         defender_fork_projection = false;
-        auto gains = limited ? bounded_gains(attacker, remaining) : legal;
+        auto gains = (limited || (full_cone && cone_turns == 3))
+            ? bounded_gains(attacker, remaining) : legal;
         if (es_comp.has_losing_gains) {
             if (forced >= 0 && es_comp.losing_gains.has(forced)) {
                 ++stats->es_component_gains_pruned;
@@ -950,8 +978,20 @@ auto GeniusPastimeSolver::Impl::dfpn_or(int attacker, int depth, int max_ply, At
             gains.intersect(comp_pot.live_gains);
             stats->component_gains_pruned += before - gains.count();
         }
-        const bool filter_moves = limited || apply_comp_filter || es_comp.has_losing_gains;
-        Moves root_orbit = (apply_comp_filter || es_comp.has_losing_gains) ? gains : legal;
+        if (full_cone && forced < 0 && double_fours[attacker].empty()) {
+            // A failed relaxed Maker-Breaker projection is a valid failure
+            // in the bilateral game. Inactive gains are equivalent to pass
+            // only in the projection, and survive if the pass can still win.
+            if (cone_turns == 3) {
+                gains = rank_three_gains(gains, attacker, remaining);
+            } else if (cone_turns == 4) {
+                gains = rank_four_gains(gains, attacker);
+            } else if (cone_turns == 5 && gains.count() >= 16) {
+                gains = rank_five_gains(gains, attacker);
+            }
+        }
+        const bool filter_moves = limited || full_cone || apply_comp_filter || es_comp.has_losing_gains;
+        Moves root_orbit = filter_moves ? gains : legal;
         if (mode==AttackMode::Full && depth==0 && forced<0 && !proof_guide) {
             const int before = root_orbit.count();
             root_orbit=distinct_attacks(root_orbit);
@@ -959,7 +999,7 @@ auto GeniusPastimeSolver::Impl::dfpn_or(int attacker, int depth, int max_ply, At
         }
         if (filter_moves && (forced >= 0 ? !gains.has(forced) : gains.empty())) {
             ++stats->horizon_prunes;
-            const bool cap = limited || apply_comp_filter || mode != AttackMode::Full;
+            const bool cap = limited || full_cone || apply_comp_filter || mode != AttackMode::Full;
             dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, cap, false, 0, !cap, d4_frame);
             return {INF_PN, 0, -1, cap, !cap, false};
         }
@@ -991,9 +1031,19 @@ auto GeniusPastimeSolver::Impl::dfpn_or(int attacker, int depth, int max_ply, At
                     }
                 }
             }
+            if (full_cone && !touched_out) {
+                // Swap-simulation on *both* sides' reachable five windows.
+                // A retained gain dominates all removed ones monotonically
+                // under that swap; inert tempi are not assumed unnecessary.
+                auto pool = depth == 0 ? root_orbit : gains;
+                pool = bilateral_dominance_prune(pool, attacker, remaining, true);
+                gains.intersect(pool);
+                root_orbit.intersect(pool);
+            }
             const auto opp_forks = forks(defender, moves[defender][1]);
             Moves added_set;
             for (int m : fours) {
+                if (full_cone && !gains.has(m)) continue;
                 const uint32_t penalty=probe_vct_move_disproof(attacker,mode,m,cur_root_threats)?5u:0u;
                 const uint32_t bits=endpoint_bits[attacker][m];
                 const int block=bits ? m+endpoint_offsets[std::countr_zero(bits)] : -1;
@@ -1106,8 +1156,8 @@ auto GeniusPastimeSolver::Impl::dfpn_or(int attacker, int depth, int max_ply, At
         }
 
         if (cands.empty() && !pending_sleep_count && !pending_defense_count && !pending_quiet_count && !pending_att_dead_count) {
-            dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, limited || apply_comp_filter || mode != AttackMode::Full, false, 0, defender_fork_projection && !limited && !apply_comp_filter, d4_frame);
-            return {INF_PN, 0, -1, limited || apply_comp_filter || mode != AttackMode::Full, defender_fork_projection, false};
+            dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, limited || full_cone || apply_comp_filter || mode != AttackMode::Full, false, 0, defender_fork_projection && !limited && !full_cone && !apply_comp_filter, d4_frame);
+            return {INF_PN, 0, -1, limited || full_cone || apply_comp_filter || mode != AttackMode::Full, defender_fork_projection, false};
         }
         if (proof_guide && guide_evaluations > 0 && cands.size() > 1 && depth <= 8 &&
             Clock::now() < deadline) {
@@ -1270,7 +1320,7 @@ auto GeniusPastimeSolver::Impl::dfpn_or(int attacker, int depth, int max_ply, At
             if (min_pn == 0 || clamped_dn == 0 || min_pn >= th_pn || clamped_dn >= th_dn) {
                 const int win_plies = min_pn == 0 ? 1 + c_depth[best_i] : 0;
                 const bool exact_dis = (mode == AttackMode::Full && clamped_dn == 0);
-                const bool out_cap = any_cap || limited || apply_comp_filter || exact_dis;
+                const bool out_cap = any_cap || limited || full_cone || apply_comp_filter || exact_dis;
                 dfpn_store(key, check, meta, remaining, min_pn, clamped_dn, best_move, out_cap, best_is_def, win_plies, exact_dis, d4_frame);
 
                 return {min_pn, clamped_dn, best_move, out_cap, any_tt, best_is_def, win_plies};
@@ -1440,6 +1490,15 @@ auto GeniusPastimeSolver::Impl::dfpn_and(int attacker, int depth, int max_ply, A
                     return hit;
                 };
 
+                if (certify_no_win(attacker, remaining, /*attack_turn=*/false)) {
+                    dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, true, false, 0, true, d4_frame);
+                    return {INF_PN, 0, -1, true, false, false};
+                }
+                if (has_window_refutation(attacker, remaining)) {
+                    ++stats->window_cut_prunes;
+                    dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, true, false, 0, true, d4_frame);
+                    return {INF_PN, 0, -1, true, false, false};
+                }
                 // Group A (horizon-free): sort applicable pruners by live utility.
                 std::array<std::pair<uint32_t, detail::PrunerId>, 3> hf_order;
                 int hf_count = 0;
@@ -1469,15 +1528,6 @@ auto GeniusPastimeSolver::Impl::dfpn_and(int attacker, int depth, int max_ply, A
                 }
 
                 // Group B (horizon-bounded): cheap potential/window cut first, then utility-ordered heavy pruners.
-                if (certify_no_win(attacker, remaining, /*attack_turn=*/false)) {
-                    dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, true, false, 0, true, d4_frame);
-                    return {INF_PN, 0, -1, true, false, false};
-                }
-                if (has_window_refutation(attacker, remaining)) {
-                    ++stats->window_cut_prunes;
-                    dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, true, false, 0, true, d4_frame);
-                    return {INF_PN, 0, -1, true, false, false};
-                }
                 const int att_turns = remaining / 2;
                 const bool can_three = att_turns == 3 && eligible_windows(attacker, 0) <= ThreeGoalCapacity;
                 const bool can_cpot = att_turns == 3 || att_turns == 4;

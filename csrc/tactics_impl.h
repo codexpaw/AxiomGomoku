@@ -1696,6 +1696,10 @@ struct GeniusPastimeSolver::Impl {
         ThreeGoalKey key;
         int cut = UnqueriedThreeCut;
         int attack = -1;
+        Moves gain_wins, gain_checked, active;
+        uint64_t witness = 0;
+        bool witness_ready = false;
+        bool gain_ready = false, pass_wins = false;
     };
 
     std::vector<ThreeGoalMemo> three_goal_memo;
@@ -1747,6 +1751,9 @@ struct GeniusPastimeSolver::Impl {
             std::copy_n(key.windows.begin(), key.count, entry.key.windows.begin());
             entry.cut = UnqueriedThreeCut;
             entry.attack = -1;
+            entry.gain_ready = false;
+            entry.gain_checked = {}; entry.gain_wins = {};
+            entry.witness_ready = false;
         }
         return entry;
     }
@@ -1767,11 +1774,24 @@ struct GeniusPastimeSolver::Impl {
         }
         RankThreeProjection projection;
         if (!rank_three_projection(p, projection)) return UnqueriedThreeCut;
-        if (attack_turn) {
-            entry.attack = projection.graph.attack_plan() != 0;
-            return entry.attack;
+        if (!entry.witness_ready) {
+            entry.witness = 0;
+            for (int i = 0; i < projection.size; ++i) {
+                const int m = projection.cell[i];
+                const uint64_t bit = uint64_t{1} << i;
+                const uint64_t plan = projection.graph.plan_after_gain(bit);
+                entry.gain_checked.set(m);
+                if (plan) {
+                    entry.gain_wins.set(m);
+                    entry.witness = bit | plan;
+                    break;
+                }
+            }
+            entry.witness_ready = true;
+            entry.attack = entry.witness != 0;
         }
-        const auto defense = projection.graph.defense_cut();
+        if (attack_turn) return entry.attack;
+        const auto defense = projection.graph.defense_cut_from_support(entry.witness);
         entry.cut = !defense ? NoThreeCut : !*defense ? PassThreeCut
                                                       : projection.cell[std::countr_zero(*defense)];
         return entry.cut;
@@ -1779,8 +1799,7 @@ struct GeniusPastimeSolver::Impl {
 
     bool rank_three_refutation(int p, int remaining) {
         if (remaining / 2 != 3) return false;
-        RankThreeProjection projection;
-        if (!rank_three_projection(p, projection) || !projection.graph.defender_can_hold()) return false;
+        if (three_goal_verdict(p, false) < PassThreeCut) return false;
         ++stats->rank_three_prunes;
         return true;
     }
@@ -2337,6 +2356,30 @@ struct GeniusPastimeSolver::Impl {
     };
 
     ComponentEsResult component_es_horizon_free(int attacker, bool attack_turn);
+
+    // Exact occupied-board key, not a probabilistic hash. Each worker
+    // shares the sparse live window family across all of its pruners.
+    struct SparseLiveFamily {
+        std::array<Moves, 2> board;
+        std::array<uint16_t, 160> ids{};
+        unsigned count = 0;
+        bool valid = false;
+    };
+    mutable std::array<SparseLiveFamily, 2> sparse_live_family;
+    const SparseLiveFamily& sparse_live(int p) const {
+        auto& out = sparse_live_family[p];
+        if (out.valid && out.board == occupied) return out;
+        out.board = occupied;
+        out.count = 0;
+        out.valid = false;
+        for (unsigned id = 0; id < windows.size(); ++id) {
+            if (windows.state[id].stones[1-p]) continue;
+            if (out.count == out.ids.size()) return out;
+            out.ids[out.count++] = uint16_t(id);
+        }
+        out.valid = true;
+        return out;
+    }
 
     bool exact_pairing_disproof(int attacker);
     bool horizon_free_pairing_disproof(int attacker, bool attack_turn);

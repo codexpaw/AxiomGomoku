@@ -119,7 +119,10 @@ public:
     // Zero denotes that passing is enough in the relaxed game. Otherwise
     // this is one legal first defensive move, in the projected coordinates.
     std::optional<Bits> defense_cut() const {
-        const Bits support = attack_plan();
+        return defense_cut_from_support(attack_plan());
+    }
+
+    std::optional<Bits> defense_cut_from_support(Bits support) const {
         if (!support) return Bits{0};
         for (Bits cuts = support; cuts; cuts &= cuts - 1)
             if (!attack_plan(low(cuts))) return low(cuts);

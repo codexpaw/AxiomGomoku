@@ -102,8 +102,10 @@ auto GeniusPastimeSolver::Impl::exact_pairing_disproof(int attacker) -> bool {
         std::array<int8_t, MaxCells> cell_to_bit;
         cell_to_bit.fill(-1);
         int n_bits = 0;
-        for (const auto& w : windows) {
-            if (w.stones[defender]) continue;
+        const auto& family = sparse_live(attacker);
+        if (!family.valid) return false;
+        for (unsigned i = 0; i < family.count; ++i) {
+            const auto w = windows[family.ids[i]];
             if (std::popcount(unsigned(w.empty)) < 2) return false;
             uint64_t mask = 0;
             for (unsigned empty = w.empty; empty; empty &= empty - 1) {
@@ -167,9 +169,11 @@ auto GeniusPastimeSolver::Impl::component_es_horizon_free(int attacker, bool att
         };
         std::array<uint32_t, MaxCells> cell_wt{};
         Moves touched;
-        for (unsigned id = 0; id < windows.size(); ++id) {
+        const auto& family = sparse_live(attacker);
+        if (!family.valid) return {};
+        for (unsigned i = 0; i < family.count; ++i) {
+            const unsigned id = family.ids[i];
             const auto& st = windows.state[id];
-            if (st.stones[defender]) continue;
             if (!st.empty) return {};
             const uint8_t wt = uint8_t(1u << st.stones[attacker]);
             if (nw == int(wlist.size())) return {};
@@ -231,6 +235,12 @@ auto GeniusPastimeSolver::Impl::component_potential_analysis(int p, int remainin
             if (nw == int(wlist.size())) { overflow = true; return; }
             wlist[nw++] = {uint16_t(w.id), w.empty, uint8_t(gap)};
         };
+        if (live_windows[p] <= 160) {
+            const auto& family = sparse_live(p);
+            if (family.valid) {
+                for (unsigned i = 0; i < family.count; ++i) push_win(windows[family.ids[i]]);
+            } else return {};
+        } else {
         for_goal_windows(p, push_win);
         if (t == 4 && !overflow) {
             auto stones = occupied[p];
@@ -240,6 +250,7 @@ auto GeniusPastimeSolver::Impl::component_potential_analysis(int p, int remainin
                     if (w.stones[p] == 1 && !w.stones[1 - p]) push_win(w);
                 }
             }
+        }
         }
         if (overflow) return {};
         if (nw == 0) {
@@ -321,14 +332,26 @@ auto GeniusPastimeSolver::Impl::component_potential_analysis(int p, int remainin
 
 auto GeniusPastimeSolver::Impl::rank_three_gains(Moves gains, int p, int plies) -> Moves {
         if ((plies + 1) / 2 != 3 || gains.count() < 12) return gains;
-        RankThreeProjection projection;
-        if (!rank_three_projection(p, projection)) return gains;
-        const int before = gains.count();
-        if (!projection.graph.can_win_after_pass()) gains.intersect(projection.active);
-        for (int i = 0; i < projection.size; ++i) {
-            const int m = projection.cell[i];
-            if (gains.has(m) && !projection.graph.plan_after_gain(uint64_t{1} << i)) gains.clear(m);
+        if (eligible_windows(p, 0) > ThreeGoalCapacity) return gains;
+        auto& memo = three_memo(p);
+        if (!memo.gain_ready) {
+            RankThreeProjection projection;
+            if (!rank_three_projection(p, projection)) return gains;
+            memo.active = projection.active;
+            memo.pass_wins = projection.graph.can_win_after_pass();
+            for (int i = 0; i < projection.size; ++i)
+                if (!memo.gain_checked.has(projection.cell[i]) &&
+                    projection.graph.plan_after_gain(uint64_t{1} << i))
+                    memo.gain_wins.set(projection.cell[i]);
+            memo.gain_ready = true;
+            // An outside pass cannot be stronger than a legal active gain.
+            // Leave the existing attack-plan verdict independent.
         }
+        const int before = gains.count();
+        if (!memo.pass_wins) gains.intersect(memo.active);
+        auto lost = memo.active;
+        lost.remove(memo.gain_wins);
+        gains.remove(lost);
         stats->rank_three_gains_pruned += before - gains.count();
         return gains;
     }

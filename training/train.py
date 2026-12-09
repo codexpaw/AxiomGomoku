@@ -927,11 +927,14 @@ class GomokuTrainer:
                     assessment = None
 
                 is_final_assessment = step == final_target_step
+                if arena is not None and step % eval_interval == 0 and assessment is not None and not is_final_assessment:
+                    print(f"[Arena step {step}] skipped: previous evaluation still running", flush=True)
                 if arena is not None and (is_final_assessment or (assessment is None and step % eval_interval == 0)):
                     if is_final_assessment and assessment is not None:
                         evaluation_stop.set()
                         assessment.cancel()
                     eval_size = self.eval_board_size if self.eval_board_size is not None else self.curriculum.eval_board_size
+                    print(f"[Arena step {step}] scheduled | board={eval_size} | device={self.eval_device} | killer step={self.killer_trainer.step_count}", flush=True)
                     assessment = arena.submit(
                         self._evaluate_snapshot, step, eval_size,
                         self._cpu_weights(self.raw_model),
@@ -1010,6 +1013,7 @@ class GomokuTrainer:
         from model.killer_net import GomokuKillerNet
 
         started = time.monotonic()
+        print(f"[Arena step {step}] started | device={self.eval_device} | board={board_size} | sims={self.eval_sims}", flush=True)
         best_path = self.save_dir / "best_model.pt"
         raw = self.raw_model
         shape = dict(
@@ -1042,6 +1046,10 @@ class GomokuTrainer:
             pool.close()
         stats["curriculum_stage"] = curriculum_stage
         stats["elapsed_seconds"] = time.monotonic() - started
+        if stats.get("cancelled"):
+            print(f"[Arena step {step}] main evaluation cancelled", flush=True)
+        else:
+            print(f"[Arena step {step}] main completed | champion W/D/L={stats['champ_wins']}/{stats['champ_draws']}/{stats['champ_losses']} | Rapfi W/D/L={stats['bot_wins']}/{stats['bot_draws']}/{stats['bot_losses']} | {stats['elapsed_seconds']:.1f}s", flush=True)
         if stats.get("cancelled") or stop_event.is_set():
             return step, {**stats, "cancelled": True}, {}
         if stats["is_champion_dethroned"] or not best_path.exists():
@@ -1061,11 +1069,14 @@ class GomokuTrainer:
         killer.load_checkpoint_state_dict(killer_weights)
         killer.eval().requires_grad_(False)
         tactical_started = time.monotonic()
+        print(f"[Arena step {step}] starting Killer evaluation at killer step {killer_step}", flush=True)
         tactical = self.killer_trainer.evaluate_tactical_suite(
             num_puzzles=self.killer_eval_puzzles, suite_dir=self.killer_eval_suite,
             num_simulations=self.killer_eval_sims, snapshot=killer, snapshot_step=killer_step, stop_event=stop_event,
         )
         tactical["elapsed_seconds"] = time.monotonic() - tactical_started
+        state = "cancelled" if tactical.get("cancelled") else f"failed: {tactical['error']}" if tactical.get("error") else "completed"
+        print(f"[Arena step {step}] Killer evaluation {state} | {tactical['elapsed_seconds']:.1f}s | total {time.monotonic()-started:.1f}s", flush=True)
         return step, stats, tactical
 
     def save_checkpoint(self, filename: str, step: int, winrate: float, round_total_steps: int = 1000, round_curr_step: int = 0, is_interrupted: bool = False, is_training_completed: bool = False):

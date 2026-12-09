@@ -15,6 +15,7 @@ from pathlib import Path
 from contextlib import nullcontext
 import json
 import math
+import time
 import re
 from urllib.parse import urlsplit
 import random
@@ -448,6 +449,8 @@ class KillerTrainer:
             device = next(candidate.parameters()).device
         candidate.eval().requires_grad_(False)
         cand_mcgs = KillerMCGS(candidate, device=device)
+        prefix = f"[Killer eval step {snapshot_step}]"
+        print(f"{prefix} started | device={device} | board={board_size} | sims={num_simulations} | bank={len(puzzles)}", flush=True)
 
         # 1. Load Champion Model if exists
         champ_model = None
@@ -473,6 +476,8 @@ class KillerTrainer:
         # =========================================================================
         # Track 1: Symmetrical Double-Handed Arena Duel (攻守互换对弈)
         # =========================================================================
+        if champ_mcgs is None:
+            print(f"{prefix} historical champion unavailable; duel skipped", flush=True)
         tactical_duels = random.Random(board_size + 1000).sample(
             puzzles, min(num_duels, len(puzzles)),
         ) if champ_mcgs is not None else []
@@ -521,13 +526,19 @@ class KillerTrainer:
                       f"opening pairs (balanced seed {balanced_seed})", flush=True)
             with torch.no_grad():
                 for label, openings in (("tactical", tactical_boards()), ("balanced", balanced_openings)):
-                    for opening in openings:
+                    total_pairs = len(tactical_duels) if label == "tactical" else len(balanced_openings)
+                    for index, opening in enumerate(openings, 1):
+                        pair_started = time.monotonic()
+                        print(f"{prefix} {label} duel pair {index}/{total_pairs} started", flush=True)
                         a = play_duel(opening, opening.current_player)
+                        print(f"{prefix} {label} pair {index}/{total_pairs} first game={'LDW'[a]}", flush=True)
                         b = play_duel(opening, -opening.current_player)
                         duel_strata[label][a + b] += 1
                         cand_duel_wins += (a == 2) + (b == 2)
                         champ_duel_wins += (a == 0) + (b == 0)
                         duel_draws += (a == 1) + (b == 1)
+                        n = cand_duel_wins + duel_draws + champ_duel_wins
+                        print(f"{prefix} {label} pair {index}/{total_pairs} second game={'LDW'[b]} | total W/D/L={cand_duel_wins}/{duel_draws}/{champ_duel_wins} | score={(cand_duel_wins+0.5*duel_draws)/n:.1%} | {time.monotonic()-pair_started:.1f}s", flush=True)
         except SearchCancelled:
             return {"cancelled": True, "is_promoted": False}
         except (OSError, ValueError, RuntimeError) as error:
@@ -587,13 +598,16 @@ class KillerTrainer:
             print(f"🎯 [Track 2: Blind Exam vs Rapfi] Evaluating {total_puzzles} Bank Puzzles (True Five-in-a-Row Kill)...")
             try:
                 with torch.no_grad():
-                    for board_grid, attacker_side in sampled:
+                    for index, (board_grid, attacker_side) in enumerate(sampled, 1):
+                        puzzle_started = time.monotonic()
+                        print(f"{prefix} vs Rapfi puzzle {index}/{total_puzzles} candidate started", flush=True)
                         if stop_event is not None and stop_event.is_set():
                             return {"cancelled": True}
                         cand_ok = run_puzzle_attempt(cand_mcgs, board_grid, attacker_side)
                         if cand_ok:
                             cand_solved += 1
                         if champ_mcgs is not None:
+                            print(f"{prefix} vs Rapfi puzzle {index}/{total_puzzles} candidate={int(cand_ok)} champion started", flush=True)
                             champ_ok = run_puzzle_attempt(champ_mcgs, board_grid, attacker_side)
                             if champ_ok:
                                 champ_solved += 1
@@ -601,6 +615,8 @@ class KillerTrainer:
                                 cand_only += 1
                             elif champ_ok and not cand_ok:
                                 champ_only += 1
+                        champ_report = f"{champ_solved}/{index} ({champ_solved/index:.1%})" if champ_mcgs is not None else "N/A"
+                        print(f"{prefix} vs Rapfi puzzle {index}/{total_puzzles} | candidate={cand_solved}/{index} ({cand_solved/index:.1%}) | champion={champ_report} | {time.monotonic()-puzzle_started:.1f}s", flush=True)
             except SearchCancelled:
                 return {"cancelled": True, "is_promoted": False}
             except (OSError, ValueError, RuntimeError) as error:

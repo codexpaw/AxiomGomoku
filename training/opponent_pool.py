@@ -572,6 +572,8 @@ class OpponentPool:
                     if self.champion_model is not None else None)
 
         def play_pairs(games, opponent, versus_bot):
+            label = "Rapfi" if versus_bot else "historical champion"
+            print(f"[Arena step {opening_seed}] vs {label}: starting {games} games", flush=True)
             counts = [0] * 5
             wins = draws = losses = 0
             for index in range(games // 2):
@@ -587,6 +589,9 @@ class OpponentPool:
                 pair = 0
                 outcomes = []
                 for color in (1, -1):
+                    game_no = 2 * index + len(outcomes) + 1
+                    game_started = time.monotonic()
+                    print(f"[Arena step {opening_seed}] vs {label} {game_no}/{games} candidate={'black' if color == 1 else 'white'} started", flush=True)
                     board = opening.copy()
                     self.mcts.clear_transposition_table()
                     opponent.clear_cache() if versus_bot else opponent.clear_transposition_table()
@@ -615,6 +620,8 @@ class OpponentPool:
                         pair += 1
                     else:
                         outcomes.append(0)
+                    w, d, l = wins + outcomes.count(2), draws + outcomes.count(1), losses + outcomes.count(0)
+                    print(f"[Arena step {opening_seed}] vs {label} {game_no}/{games} result={'LDW'[outcomes[-1]]} | W/D/L={w}/{d}/{l} | score={(w + 0.5*d)/game_no:.1%} | {time.monotonic()-game_started:.1f}s", flush=True)
                 wins += outcomes.count(2)
                 draws += outcomes.count(1)
                 losses += outcomes.count(0)
@@ -625,6 +632,10 @@ class OpponentPool:
         # A call borrows those pool-owned resources rather than destroying them.
         with self._arena_lock:
             heuristic = self.heuristic_bot
+            if champion is None:
+                print(f"[Arena step {opening_seed}] historical champion unavailable; match skipped", flush=True)
+            if heuristic is None:
+                print(f"[Arena step {opening_seed}] Rapfi unavailable; match skipped", flush=True)
             champ = play_pairs(champ_games, champion, False) if champion else (0, 0, 0, [0] * 5)
             if champ is None:
                 return {"cancelled": True}

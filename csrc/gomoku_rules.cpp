@@ -223,13 +223,33 @@ std::string RuleBoard::key(int player) const {
 }
 
 int RuleBoard::winner() const {
-    for (int move = 0; move < width * width; ++move) {
-        const int player = cells[move];
-        if (!player) continue;
-        for (int axis = 0; axis < 4; ++axis) {
-            const int length = run(move, axis);
-            const bool exact = variant == Rule::Standard || (variant == Rule::Renju && player == 1);
-            if (exact ? length == 5 : length >= 5) return player;
+    if (occupied < 5) return 0;
+    const int n = width;
+    const bool standard = variant == Rule::Standard;
+    const bool renju = variant == Rule::Renju;
+    // Scan maximal run starts in original row-major order, including
+    // positions containing winners of both colors.
+    for (int r = 0; r < n; ++r) {
+        for (int c = 0; c < n; ++c) {
+            const int move = r * n + c;
+            const int player = cells[move];
+            if (!player) continue;
+            const bool exact = standard || (renju && player == 1);
+            const auto wins = [&](int step, int room, bool predecessor) {
+                if (room < 5 || predecessor) return false;
+                if (cells[move + step] != player ||
+                    cells[move + 2 * step] != player ||
+                    cells[move + 3 * step] != player ||
+                    cells[move + 4 * step] != player) return false;
+                return !exact || room == 5 || cells[move + 5 * step] != player;
+            };
+            if (wins(1, n - c, c > 0 && cells[move - 1] == player) ||
+                wins(n, n - r, r > 0 && cells[move - n] == player) ||
+                wins(n + 1, std::min(n - r, n - c),
+                     r > 0 && c > 0 && cells[move - n - 1] == player) ||
+                wins(n - 1, std::min(n - r, c + 1),
+                     r > 0 && c + 1 < n && cells[move - n + 1] == player))
+                return player;
         }
     }
     return 0;

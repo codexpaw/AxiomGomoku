@@ -2239,7 +2239,8 @@ public:
              py::array_t<uint8_t, py::array::c_style | py::array::forcecast> cand_mask,
              py::array_t<float, py::array::c_style | py::array::forcecast> prior,
              int batch, const py::object& callback, float root_value,
-             const py::object& should_stop = py::none()) {
+             const py::object& should_stop = py::none(), bool root_exploration = false,
+             float prior_blend = 1.0f) {
         auto lock = acquire();
         const SearchCancellation stop(should_stop);
         stop.check();
@@ -2261,6 +2262,8 @@ public:
             canonical_prior[i] = prior.data()[original];
         }
         TORCH_CHECK(std::isfinite(root_value) && std::abs(root_value) <= 1, "Illegal root value");
+        TORCH_CHECK(std::isfinite(prior_blend) && prior_blend >= 0 && prior_blend <= 1,
+                    "Illegal tactical root prior blend");
         const int cand_count = (int)std::count(mask.begin(), mask.end(), uint8_t(1));
         gomoku::RootTactics tactics;
         if (board.occupied_count >= 3) {
@@ -2287,11 +2290,36 @@ public:
                     mask = std::move(defenses);
                 }
             }
-            expand(root, mask, canonical_prior.data(), root_value, nullptr, 1, complete_actions);
+            std::array<float, 625> spatial;
+            if (prior_blend < 1.0f) {
+                canonical.compute_reachability(spatial.data());
+                float nn_mass = 0, spatial_mass = 0;
+                int legal_n = 0;
+                for (int i = 0; i < cells; ++i) if (mask[i]) {
+                    nn_mass += canonical_prior[i];
+                    spatial_mass += spatial[i];
+                    ++legal_n;
+                }
+                if (legal_n != 0) {
+                    const float uniform = 1.0f / legal_n;
+                    for (int i = 0; i < cells; ++i) if (mask[i]) {
+                        canonical_prior[i] = nn_mass > 0 ? canonical_prior[i] / nn_mass : uniform;
+                        // Keep a positive floor, even for moves outside every
+                        // live five-window. This prior must never prune moves.
+                        spatial[i] = spatial_mass > 0 ?
+                            0.85f * spatial[i] / spatial_mass + 0.15f * uniform : uniform;
+                    }
+                }
+            }
+            expand(root, mask, canonical_prior.data(), root_value,
+                   prior_blend < 1.0f ? spatial.data() : nullptr, prior_blend, complete_actions);
         }
         stop.check();
+        // Scale concentration by the actual number of retained root moves.
+        // run() adds noise before visit allocation, and skips solved/forced roots.
+        const float alpha = 10.0f / std::max(1, int(nodes[root].edge_count));
         const auto result = run(board, root, simulations, temperature, board.size, callback,
-                                batch, 1, true, false, 1, 0, stop);
+                                batch, 1, true, root_exploration, alpha, 0.20f, stop);
         stop.check();
         retain_graph_certificate(board, root);
         stop.check();
@@ -2377,7 +2405,9 @@ PYBIND11_MODULE(mcgs_fast_ext, m) {
             py::arg("batch_k") = 16,
             py::arg("eval_callback") = py::none(),
             py::arg("root_value") = 0.0f,
-            py::arg("should_stop") = py::none()
+            py::arg("should_stop") = py::none(),
+            py::arg("root_exploration") = false,
+            py::arg("prior_blend") = 1.0f
         )
         .def("root_proof", &FastMCGSEngine::root_proof)
         .def("search_gumbel", &FastMCGSEngine::search_gumbel,

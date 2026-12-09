@@ -8,7 +8,7 @@
 
 namespace gomoku {
 
-enum TSSStatus : int8_t { TSS_LOSS = -1, TSS_NONE, TSS_WIN, TSS_TIMEOUT, TSS_NONE_TIMEOUT };
+enum TSSStatus : int8_t { TSS_LOSS = -1, TSS_NONE, TSS_WIN, TSS_TIMEOUT, TSS_NONE_TIMEOUT, TSS_DRAW };
 
 struct ProofAlias {
     uint16_t move;
@@ -189,7 +189,11 @@ public:
 
     void set_board_fast(const int8_t input[25][25], int size);
     TSSResult solve(int current_player = 1, double limit_ms = 200.0);
+    // TSS_NONE is unilateral: no forced win for player. It does not imply
+    // either draw or loss. The opt-in overload adjudicates all three outcomes
+    // under the same time/node budget; unresolved outcomes return TSS_TIMEOUT.
     TSSResult solve_play(int player, double limit_ms);
+    TSSResult solve_play(int player, double limit_ms, bool prove_loss);
     TSSResult solve_bounded(int current_player, int max_plies, double limit_ms = 200.0);
     // -1: Full bounded search; a nonnegative defense_moves requests selective Hidden.
     // Only exhaustive_plies > 0 certifies a bounded no-win on a nonterminal board.

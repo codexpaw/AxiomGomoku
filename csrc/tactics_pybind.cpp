@@ -116,6 +116,7 @@ PYBIND11_MODULE(genius_tss_ext, m) {
         .value("TSS_LOSS", TSS_LOSS)
         .value("TSS_TIMEOUT", TSS_TIMEOUT)
         .value("TSS_NONE_TIMEOUT", TSS_NONE_TIMEOUT)
+        .value("TSS_DRAW", TSS_DRAW)
         .export_values();
 
     py::class_<WinningContinuation>(m, "WinningContinuation", py::module_local())
@@ -271,11 +272,12 @@ PYBIND11_MODULE(genius_tss_ext, m) {
             py::gil_scoped_release release;
             return solver.solve(player, ms);
         }, py::arg("current_player") = 1, py::arg("limit_ms") = 200.0)
-        .def("solve_play", [](PythonSolver& solver, int player, double ms) {
+        .def("solve_play", [](PythonSolver& solver, int player, double ms, bool prove_loss) {
             PythonSolver::Operation operation(solver);
             py::gil_scoped_release release;
-            return solver.solve_play(player, ms);
-        }, py::arg("current_player") = 1, py::arg("limit_ms") = 200.0)
+            return solver.solve_play(player, ms, prove_loss);
+        }, py::arg("current_player") = 1, py::arg("limit_ms") = 200.0,
+           py::arg("prove_loss") = false)
         .def("solve_bounded", [](PythonSolver& solver, int player, int plies, double ms) {
             PythonSolver::Operation operation(solver);
             py::gil_scoped_release release;

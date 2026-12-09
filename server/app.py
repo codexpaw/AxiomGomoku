@@ -324,6 +324,20 @@ def solve_tactical_killer_puzzle():
                 "prob": visit_prob(m),
             })
 
+        tactical_moves = set(c_info["moves"])
+        legal_policy = [
+            {
+                "move": move,
+                "row": move // board_size,
+                "col": move % board_size,
+                # Keep the underlying policy precision: rounding candidate
+                # labels must not hide small nonzero search probabilities.
+                "prob": float(policy_p[move]) if move < len(policy_p) else 0.0,
+                "is_tactical": move in tactical_moves,
+            }
+            for move in map(int, np.flatnonzero(current_board.get_legal_mask()))
+        ]
+
         # A legal recommendation need not itself be a tactical candidate.
         best_move = None
         if isinstance(best_mv, (int, np.integer)):
@@ -341,6 +355,7 @@ def solve_tactical_killer_puzzle():
             },
             "best_move": best_move,
             "candidates": cands_with_coords,
+            "legal_policy": legal_policy,
             "is_immediate_win": bool(c_info["is_immediate_win"]),
             "search_time_ms": round(search_ms, 2),
             "simulations": 1400,

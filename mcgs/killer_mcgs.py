@@ -81,7 +81,7 @@ class KillerMCGS:
 
     def search(self, board: GomokuBoard, num_simulations: int = 1400, temperature: float = 1.0,
                anneal_lambda: float = 1.0, batch_k: int = 16, *,
-               stop_event=None) -> Tuple[np.ndarray, np.ndarray, int]:
+               stop_event=None, root_exploration: bool = False) -> Tuple[np.ndarray, np.ndarray, int]:
         def check_stop():
             if stop_event is not None and stop_event.is_set():
                 raise SearchCancelled("MCGS search cancelled")
@@ -105,6 +105,7 @@ class KillerMCGS:
                 board, num_simulations, temperature, anneal_lambda, batch_k,
                 check_revision=check_revision, model_locked=frozen,
                 **({} if stop_event is None else {"stop_event": stop_event}),
+                **({"root_exploration": True} if root_exploration else {}),
             )
             check_stop()
             if used_nn:
@@ -128,7 +129,7 @@ class KillerMCGS:
         temperature: float = 1.0,
         anneal_lambda: float = 1.0,
         batch_k: int = 16,
-        *, check_revision, model_locked: bool = False, stop_event=None,
+        *, check_revision, model_locked: bool = False, stop_event=None, root_exploration: bool = False,
     ) -> Tuple[Tuple[np.ndarray, np.ndarray, int], bool]:
         """
         Executes Specialized Subspace MCGS Search powered by Native C++23 FastMCGSEngine.
@@ -293,6 +294,10 @@ class KillerMCGS:
             return pol.contiguous(), val.contiguous()
 
         stop = {} if stop_event is None else {"should_stop": stop_event.is_set}
+        # Exploration is opt-in for data generation only; Arena and interactive
+        # calls retain their old deterministic priors by default.
+        exploration = ({"root_exploration": True, "prior_blend": min(0.85, anneal_lambda)}
+                       if root_exploration else {})
         probs_list, root_val, raw_best_move = self.cpp_engine.search_subspace(
             fast_board,
             num_simulations,
@@ -302,11 +307,13 @@ class KillerMCGS:
             batch_k,
             eval_callback,
             float(outcome_probs[0] - outcome_probs[1]),
-            **stop,
+            **stop, **exploration,
         )
         action_probs = np.asarray(probs_list, dtype=np.float32)
         proven = self.cpp_engine.root_proof()
-        if proven == -1 or (proven == 1 and self.cpp_engine.stats()["proof_available"]):
+        if proven == 0:  # Proven::Draw, never inferred from a numeric Q.
+            self.last_proof = 2
+        elif proven == -1 or (proven == 1 and self.cpp_engine.stats()["proof_available"]):
             self.last_proof = 0 if proven == 1 else 1
 
         best_move = raw_best_move if raw_best_move >= 0 else (int(np.argmax(action_probs)) if np.any(action_probs > 0) else -1)

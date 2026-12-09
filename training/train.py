@@ -247,7 +247,7 @@ class GomokuTrainer:
         if k_buf_file.exists():
             k_loaded = self.killer_buffer.load_from_disk(str(k_buf_file))
             if k_loaded > 0:
-                print(f"🗡️ Restored {k_loaded:,} Killer AI replay buffer samples (WIN: {len(self.killer_buffer.win_buffer)}, LOSS: {len(self.killer_buffer.loss_buffer)}, NONE: {len(self.killer_buffer.none_buffer)})")
+                print(f"🗡️ Restored {k_loaded:,} Killer AI replay buffer samples (WIN: {len(self.killer_buffer.win_buffer)}, LOSS: {len(self.killer_buffer.loss_buffer)}, NONE: {len(self.killer_buffer.none_buffer)}, Policy: {len(self.killer_buffer.policy_buffer)})")
 
     def _new_optimizer(self):
         if self.optimizer_type == "muon" and self.device.type == "cuda":
@@ -825,11 +825,12 @@ class GomokuTrainer:
                 k_w = len(self.killer_buffer.win_buffer)
                 k_l = len(self.killer_buffer.loss_buffer)
                 k_n = len(self.killer_buffer.none_buffer)
-                k_total = k_w + k_l + k_n
+                k_p = len(self.killer_buffer.policy_buffer)
+                k_total = k_w + k_l + k_n + k_p
                 if self.last_k_metrics is not None:
-                    killer_status_str = f"🗡️ Killer: [Step {self.killer_trainer.step_count:4d} | Buf: {k_total:,} (W:{k_w} L:{k_l} N:{k_n}) | Loss: {self.last_k_metrics['loss_total']:.3f} (OutAcc:{self.last_k_metrics['outcome_acc']:.0%})]"
+                    killer_status_str = f"🗡️ Killer: [Step {self.killer_trainer.step_count:4d} | Buf: {k_total:,} (W:{k_w} L:{k_l} N:{k_n} P:{k_p}) | Loss: {self.last_k_metrics['loss_total']:.3f} (OutAcc:{self.last_k_metrics['outcome_acc']:.0%})]"
                 else:
-                    killer_status_str = f"Killer replay: {k_total} positions (W:{k_w} L:{k_l} N:{k_n})"
+                    killer_status_str = f"Killer replay: {k_total} positions (W:{k_w} L:{k_l} N:{k_n} P:{k_p})"
 
                 print(
                     f"Step [{step:5d} | Run: {curr_run_step:4d}/{curr_target_total:4d}] "
@@ -853,7 +854,7 @@ class GomokuTrainer:
                         self.last_k_metrics = k_metrics
                     if updated_killer and self.killer_trainer.step_count % 5 == 0:
                         print(f"🗡️  [Killer AI Step #{self.killer_trainer.step_count:4d}] | "
-                              f"Buffer: {k_total:,} (WIN={len(self.killer_buffer.win_buffer)}, LOSS={len(self.killer_buffer.loss_buffer)}, NONE={len(self.killer_buffer.none_buffer)}) | "
+                              f"Buffer: {k_total:,} (WIN={len(self.killer_buffer.win_buffer)}, LOSS={len(self.killer_buffer.loss_buffer)}, NONE={k_n}, Policy={k_p}) | "
                               f"Loss: {k_metrics['loss_total']:.4f} (Outcome: {k_metrics['loss_outcome']:.4f}, Policy: {k_metrics['loss_policy']:.4f}) | "
                               f"Outcome Acc: {k_metrics['outcome_acc']:.1%}")
 
@@ -880,6 +881,7 @@ class GomokuTrainer:
                         "killer_win_count": len(self.killer_buffer.win_buffer),
                         "killer_loss_count": len(self.killer_buffer.loss_buffer),
                         "killer_none_count": len(self.killer_buffer.none_buffer),
+                        "killer_policy_only_count": len(self.killer_buffer.policy_buffer),
                         "arena_winrate": float(self.latest_arena_winrate),
                         "arena_winrate_bot": float(self.latest_arena_winrate),
                         "arena_winrate_champ": float(self.latest_champ_winrate),

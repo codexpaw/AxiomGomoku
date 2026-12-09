@@ -304,9 +304,16 @@ document.addEventListener("DOMContentLoaded", () => {
             const candidates = Array.isArray(killerOverlay.candidates) ? killerOverlay.candidates : [];
             const samePoint = cand => best && cand?.row === best.row && cand?.col === best.col;
             const bestCandidate = candidates.find(samePoint);
-            const badges = candidates.filter(cand => cand && !samePoint(cand));
+            const legalPolicy = Array.isArray(killerOverlay.legal_policy) ? killerOverlay.legal_policy : null;
+            const displayedPolicy = legalPolicy ?? candidates.map(cand => cand && { ...cand, is_tactical: true });
+            const badges = displayedPolicy.filter(cand => cand && !samePoint(cand));
             if (best) {
-                badges.push({ ...best, prob: Number.isFinite(best.prob) ? best.prob : bestCandidate?.prob });
+                const bestPolicy = legalPolicy?.find(samePoint);
+                badges.push({
+                    ...best,
+                    prob: bestPolicy?.prob ?? (Number.isFinite(best.prob) ? best.prob : bestCandidate?.prob),
+                    is_tactical: bestPolicy?.is_tactical ?? Boolean(bestCandidate)
+                });
             }
             badges.forEach(cand => {
                 const r = cand.row;
@@ -318,8 +325,9 @@ document.addEventListener("DOMContentLoaded", () => {
                     const isBest = samePoint(cand);
                     const prob = Number.isFinite(cand.prob) ? Math.min(1, Math.max(0, cand.prob)) : 0;
 
-                    // If not best move and visit prob is effectively 0, skip cluttering the board with 0% badges
-                    if (!isBest && prob < 0.02) {
+                    // A positive actual policy entry is always visible. Zero
+                    // entries carry no marker unless chosen as the best move.
+                    if (!isBest && prob <= 0) {
                         return;
                     }
 
@@ -328,6 +336,10 @@ document.addEventListener("DOMContentLoaded", () => {
                         ctx.fillStyle = "rgba(225, 29, 72, 0.90)"; // Crimson for Best Kill Move
                         ctx.strokeStyle = "#ffffff";
                         ctx.lineWidth = 2.2;
+                    } else if (!cand.is_tactical) {
+                        ctx.fillStyle = "rgba(37, 99, 235, " + Math.min(0.88, 0.46 + 1.6 * prob) + ")";
+                        ctx.strokeStyle = "rgba(255, 255, 255, 0.72)";
+                        ctx.lineWidth = 1.0;
                     } else {
                         ctx.fillStyle = `rgba(244, 63, 94, ${Math.min(0.85, prob * 1.5 + 0.2)})`; // Rose for candidate threats
                         ctx.strokeStyle = "rgba(255, 255, 255, 0.7)";
@@ -344,9 +356,10 @@ document.addEventListener("DOMContentLoaded", () => {
                     ctx.font = canvasFont(isBest?11:10,"sans-serif",true);
                     ctx.textAlign = "center";
                     ctx.textBaseline = "middle";
-                    const pct = Math.round(prob * 100);
-                    const label = bestCandidate ? "杀" : "荐";
-                    const txt = isBest ? (pct > 0 ? `${label} ${pct}%` : label + "点") : `${pct}%`;
+                    const pct = prob > 0 && prob < 0.0001 ? "<0.01%"
+                        : (prob >= 0.01 ? (prob * 100).toFixed(0) : (prob * 100).toFixed(2)) + "%";
+                    const label = cand.is_tactical ? "杀" : "荐";
+                    const txt = isBest ? (prob > 0 ? `${label} ${pct}` : label + "点") : `${pct}`;
                     ctx.fillText(txt, x, y);
                     ctx.restore();
                 }
@@ -865,7 +878,7 @@ document.addEventListener("DOMContentLoaded", () => {
                 if (!resp.ok || data.status !== "success") throw new Error(data.detail || data.message || "战术搜索失败");
                 if (data.status === "success") {
                     const candidates = Array.isArray(data.candidates) ? data.candidates : [];
-                    killerOverlay = { candidates, best_move: data.best_move };
+                    killerOverlay = { candidates, legal_policy: data.legal_policy, best_move: data.best_move };
                     renderBoard();
 
                     killerResultBox.style.display = "block";

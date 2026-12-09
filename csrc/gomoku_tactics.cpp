@@ -530,6 +530,10 @@ TSSResult GeniusPastimeSolver::solve(int player, double limit_ms) {
 }
 
 TSSResult GeniusPastimeSolver::solve_play(int player, double limit_ms) {
+    return solve_play(player, limit_ms, false);
+}
+
+TSSResult GeniusPastimeSolver::solve_play(int player, double limit_ms, bool prove_loss) {
     const int p = side(player);
     const int opp = 1 - p;
     if (!std::isfinite(limit_ms) || limit_ms < 0 || limit_ms > 3600000)
@@ -555,12 +559,20 @@ TSSResult GeniusPastimeSolver::solve_play(int player, double limit_ms) {
         return {TSS_LOSS, forced, 2, {forced, reply.first()}, true, {}};
     }
     const int legal_count = b.legal.count();
-    if (legal_count == 0) return {};
+    if (legal_count == 0)
+        return {prove_loss ? TSS_DRAW : TSS_NONE, -1, 0, {}, false, {}};
     // At most two empty cells means this side has at most one move.
     // Immediate wins and opposing dual fives were handled above.
     if (legal_count <= 2) {
         telemetry.exhaustive_plies = legal_count;
-        return {TSS_NONE, forced, 0, {}, false, {}};
+        // The legal blocker (if any) prevents the other side's only
+        // possible win. Both sides have at most one move left.
+        return {prove_loss ? TSS_DRAW : TSS_NONE,
+                prove_loss && forced < 0 ? b.legal.first() : forced, 0, {}, false, {}};
+    }
+    if (prove_loss && b.live_windows[p] == 0 && b.live_windows[opp] == 0) {
+        telemetry.exhaustive_plies = legal_count;
+        return {TSS_DRAW, b.legal.first(), 0, {}, false, {}};
     }
 
     const auto now = Clock::now();
@@ -577,6 +589,151 @@ TSSResult GeniusPastimeSolver::solve_play(int player, double limit_ms) {
         ++telemetry.dfpn_symmetric_proofs;
         return solved(false);
     }
+    if (prove_loss) {
+        const auto global_deadline = b.hard_deadline;
+        const uint64_t global_nodes = uint64_t(node_budget);
+        b.total_node_budget = global_nodes;
+        b.lemma_attempts_remaining = 0;
+        b.delta_full_play = true;
+        if (!b.active_two_valid) b.build_two();
+        Impl::ProofLedger ledger;
+        auto* const previous_ledger = b.ledger;
+        b.ledger = &ledger;
+        struct RestorePlayState {
+            Impl& b;
+            Impl::ProofLedger* ledger;
+            Clock::time_point deadline;
+            uint64_t nodes;
+            ~RestorePlayState() {
+                b.ledger = ledger;
+                b.hard_deadline = b.deadline = deadline;
+                b.total_node_budget = b.phase_node_limit = nodes;
+                b.delta_full_play = false;
+                for (auto& x : b.three_delta) x.reset();
+            }
+        } restore{b, previous_ledger, global_deadline, global_nodes};
+
+        auto run = [&](int attacker, Clock::time_point cutoff, uint64_t cap,
+                       bool root, bool& disproved) -> Proof {
+            disproved = false;
+            const auto started = Clock::now();
+            if (started >= cutoff || telemetry.total_nodes >= cap) return {};
+            const auto slice = cutoff - started;
+            const auto available = cap - telemetry.total_nodes;
+            const auto cert_nodes = std::min<uint64_t>(1024, available / 16);
+            b.hard_deadline = cutoff;
+            b.deadline = cutoff - b.certificate_budget(slice);
+            b.total_node_budget = cap;
+            b.phase_node_limit = cap - cert_nodes;
+            b.root_cap = b.legal.count();
+            b.full_probe_time = slice / 16;
+            b.full_probe_nodes = std::min<uint64_t>(4096, available / 16);
+            b.full_probe_tried.fill(0);
+            b.dfpn_urgent = false;
+            b.next_dfpn_epoch();
+            const auto prior_misses = telemetry.extract_misses;
+            auto proof = root ? b.run_full_dfpn_parallel(attacker, b.root_cap,
+                                                          dfpn_worker_count(), &disproved)
+                              : b.run_dfpn(attacker, b.root_cap, AttackMode::Full, 0,
+                                           false, &disproved);
+            disproved &= !proof && telemetry.extract_misses == prior_misses;
+            b.hard_deadline = global_deadline;
+            b.total_node_budget = global_nodes;
+            return proof;
+        };
+
+        // Keep a real reserve for the opposite question. The reserve is part
+        // of, not additional to, the caller's single absolute budget.
+        bool no_win = b.live_windows[p] == 0;
+        if (!no_win) {
+            const uint64_t root_cap = std::max<uint64_t>(1, global_nodes - global_nodes/3);
+            active_proof = run(p, now + duration - duration/3, root_cap, true, no_win);
+            if (active_proof) {
+                ++telemetry.dfpn_root_wins;
+                return solved();
+            }
+        }
+
+        // With one immediate threat, every move but its blocker loses on
+        // the next ply. Otherwise keep EVERY legal move, including quiet ones.
+        auto replies = b.legal;
+        if (forced >= 0) {
+            replies = {};
+            replies.set(forced);
+        } else {
+            replies = b.distinct_attacks(replies); // Full-board D4 orbit representatives only.
+        }
+        auto undecided = b.ordered(replies, p, true);
+        int best_resist_move = -1, best_loss_depth = -1;
+        std::vector<int> best_loss_path;
+        auto exhausted = [&] {
+            return Clock::now() >= global_deadline || telemetry.total_nodes >= global_nodes;
+        };
+        // A fair first sweep prevents one hard defense from starving easy
+        // refutations or a quick draw witness. Unresolved defenses get a
+        // second sweep with the remaining allowance, never false losses.
+        for (int pass = 0; pass < 2 && !undecided.empty() && !exhausted(); ++pass) {
+            std::vector<int> retry;
+            retry.reserve(undecided.size());
+            for (size_t i = 0; i < undecided.size(); ++i) {
+                if (exhausted()) {
+                    retry.insert(retry.end(), undecided.begin()+i, undecided.end());
+                    break;
+                }
+                const int move = undecided[i];
+                bool opponent_no_win = false;
+                Proof loss;
+                {
+                    Impl::ScopedMove play(b, move, p);
+                    if (const int reply = b.moves[opp][2].first(); reply >= 0)
+                        loss = Impl::make_proof(reply, 1, "five");
+                    else if (b.legal.count() <= 2 || b.live_windows[opp] == 0)
+                        opponent_no_win = true;
+                    else {
+                        const auto cur = Clock::now();
+                        const auto divisor = int64_t(pass ? undecided.size()-i : 2*(undecided.size()-i));
+                        const auto volume = std::max<uint64_t>(1, (global_nodes-telemetry.total_nodes)/divisor);
+                        const auto cutoff = std::min(global_deadline, cur + (global_deadline-cur)/divisor);
+                        loss = run(opp, cutoff, telemetry.total_nodes + volume, false, opponent_no_win);
+                    }
+                }
+                if (opponent_no_win) {
+                    // A single move that denies the opponent any win gives a
+                    // non-loss, not necessarily a draw. To report a draw we
+                    // must also deny our own forced win from the actual root.
+                    if (!no_win && !exhausted()) {
+                        active_proof = run(p, global_deadline, global_nodes, true, no_win);
+                        if (active_proof) {
+                            ++telemetry.dfpn_root_wins;
+                            return solved();
+                        }
+                    }
+                    if (!no_win) return {TSS_TIMEOUT, move, 0, {}, false, {}};
+                    telemetry.exhaustive_plies = legal_count;
+                    return {TSS_DRAW, move, 0, {}, false, {}};
+                }
+                if (!loss) {
+                    retry.push_back(move);
+                    continue;
+                }
+                if (loss->depth > best_loss_depth) {
+                    best_loss_depth = loss->depth;
+                    best_resist_move = move;
+                    best_loss_path = Impl::principal(loss);
+                    best_loss_path.insert(best_loss_path.begin(), move);
+                }
+            }
+            undecided = std::move(retry);
+        }
+        if (undecided.empty() && best_resist_move >= 0) {
+            telemetry.exhaustive_plies = legal_count;
+            return {TSS_LOSS, best_resist_move, 1 + best_loss_depth,
+                    std::move(best_loss_path), true, {}};
+        }
+        if (no_win) telemetry.exhaustive_plies = legal_count;
+        return {TSS_TIMEOUT, forced, 0, {}, false, {}};
+    }
+
     // One clock for every search node. Leave a small tail only to validate
     // and materialize the already found certificate, never for another search phase.
     b.deadline = b.hard_deadline -
@@ -675,8 +832,13 @@ TSSResult GeniusPastimeSolver::solve_dfpn(int player, int max_plies, double limi
     // An unconstrained request must not inherit Hidden's hard exclusions
     // of quiet attacks. Explicit nonnegative budgets remain selective.
     const bool full = defense_moves == -1;
+    bool root_disproved = false;
     active_proof = b.run_dfpn(p, b.root_cap, full ? AttackMode::Full : AttackMode::Hidden,
-                             full ? 0 : defense_moves);
+                             full ? 0 : defense_moves, false, &root_disproved);
+    if (!active_proof && root_disproved && !telemetry.extract_misses) {
+        telemetry.exhaustive_plies = b.root_cap;
+        return {TSS_NONE, -1, 0, {}, false, {}};
+    }
     if (active_proof) {
         telemetry.dfpn_root_wins = 1;
     } else if (full && Clock::now() < b.hard_deadline &&
@@ -697,7 +859,7 @@ TSSResult GeniusPastimeSolver::solve_dfpn(int player, int max_plies, double limi
     if (!active_proof)
         return {b.stopped || telemetry.extract_misses != 0 || Clock::now() >= b.deadline
                     ? TSS_TIMEOUT
-                    : (full ? TSS_NONE : TSS_NONE_TIMEOUT),
+                    : (full ? TSS_TIMEOUT : TSS_NONE_TIMEOUT),
                 -1, 0, {}, false, {}};
     return {TSS_WIN, active_proof->my_move, active_proof->depth, Impl::principal(active_proof), false, active_proof};
 }

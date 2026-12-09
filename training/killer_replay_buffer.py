@@ -1,12 +1,12 @@
 """
-Decoupled 40% WIN / 30% LOSS / 30% NONE Balanced Replay Buffer for Solver AI.
-Features:
-  - 3 Independent FIFO sub-buffers for Class Balancing
-  - Trajectory-step flattening (every step along a winning path stored as individual WIN sample)
-  - Defensive Perturbation: Random perturbations on non-critical defender moves
-  - Guaranteed 32-batch ratio (13 WIN, 10 LOSS, 9 NONE)
+Class-balanced tactical value replay plus an isolated policy-only lane.
+
+The labeled capacity retains the historical WIN/LOSS/NONE split. Policy-only
+rows have their own bounded capacity and never consume a labeled slot or enter
+the value loss.
 """
 
+from bisect import bisect_right
 import threading
 from typing import Dict, List, Optional, Tuple, Any
 import random
@@ -18,6 +18,10 @@ from training.replay_archive import read_replay, save_with_backup
 from training.killer_replay_storage import KillerReplayPool
 from model.feature_encoder import GomokuFeatureEncoder
 
+
+_VALUE_LANES = ("win", "loss", "none")
+_LANES = (*_VALUE_LANES, "policy")
+_REPLAY_VERSION = 8
 
 
 def _killer_feature_layout(feat):
@@ -64,14 +68,12 @@ class KillerReplayBuffer:
         self.cap_win = int(max_capacity * 0.40)
         self.cap_loss = int(max_capacity * 0.30)
         self.cap_none = int(max_capacity * 0.30)
-
-        self.win_buffer = KillerReplayPool(self.cap_win, KillerSample)
-        self.loss_buffer = KillerReplayPool(self.cap_loss, KillerSample)
-        self.none_buffer = KillerReplayPool(self.cap_none, KillerSample)
-
-        self.win_pos: int = 0
-        self.loss_pos: int = 0
-        self.none_pos: int = 0
+        # Keep enough headroom to migrate even a v7 NONE ring filled entirely
+        # with policy-only rows. Pages are allocated lazily as rows arrive.
+        self.cap_policy = self.cap_none
+        for name in _LANES:
+            setattr(self, f"{name}_buffer", KillerReplayPool(getattr(self, f"cap_{name}"), KillerSample))
+            setattr(self, f"{name}_pos", 0)
 
         # 64-bit Exact Orientation Zobrist Hash Index: {state_hash: (pool_name, slot_index)}
         self.hash_to_slot: Dict[int, Tuple[str, int]] = {}
@@ -134,12 +136,15 @@ class KillerReplayBuffer:
 
         self.hash_to_slot[sample.state_hash] = (pool_name, slot_idx)
 
+    @staticmethod
+    def _lane(sample: KillerSample) -> str:
+        return _VALUE_LANES[sample.outcome_label] if sample.belief.any() else "policy"
+
     def _insert_sample(self, sample: KillerSample):
-        names = ("win", "loss", "none")
         sh = sample.state_hash
         slot = self.hash_to_slot.get(sh)
         if slot is None:
-            self._insert_to_circular_pool(sample, names[sample.outcome_label])
+            self._insert_to_circular_pool(sample, self._lane(sample))
             self.total_inserted += 1
             return True
 
@@ -163,7 +168,7 @@ class KillerReplayBuffer:
                 if policy.sum() > 0:
                     sample.target_probs = (policy / policy.sum()).astype(np.float16)
                     sample.target_move = int(policy.argmax())
-        new_pool = names[sample.outcome_label]
+        new_pool = self._lane(sample)
         if pool == new_pool:
             getattr(self, f"{pool}_buffer")[index] = sample
         else:
@@ -175,15 +180,19 @@ class KillerReplayBuffer:
                         state_hash=None, verified=False, belief=None):
         policy_only = label is None
         if (policy_only and (verified or belief is not None)
-                or not policy_only and (label not in (0, 1, 2) or (verified and label == 2))):
+                or not policy_only and label not in (0, 1, 2)):
             raise ValueError("Invalid tactical evidence")
         # A policy target must be supported by the candidate mask.
         candidate_mask = np.asarray(candidate_mask, dtype=bool).reshape(-1)
         policy = None
         if target_probs is not None:
-            masked = np.asarray(target_probs, dtype=np.float32).reshape(-1) * candidate_mask
-            if masked.sum() > 0:
-                policy = masked / masked.sum()
+            probs = np.asarray(target_probs, dtype=np.float32).reshape(-1)
+            if probs.size != candidate_mask.size or not np.isfinite(probs).all() or (probs < 0).any():
+                raise ValueError("Invalid tactical policy")
+            masked = np.where(candidate_mask, probs, 0)
+            mass = masked.sum(dtype=np.float64)
+            if mass > 0:
+                policy = (masked.astype(np.float64) / mass).astype(np.float32)
         if not (0 <= target_move < len(candidate_mask) and candidate_mask[target_move]):
             target_move = -1
         feat = _killer_feature_layout(feat)
@@ -192,8 +201,8 @@ class KillerReplayBuffer:
         if policy_only:
             if policy is None and target_move < 0:
                 return False
-            # Store in the neutral sampling lane; a zero belief contributes
-            # no outcome supervision, including after eviction or reload.
+            # Numeric storage label 2 is only a placeholder in the policy lane;
+            # the zero belief is never used as a neutral value target.
             label, belief = 2, np.zeros(3, dtype=np.float32)
         elif verified:
             belief = None
@@ -227,6 +236,8 @@ class KillerReplayBuffer:
         Pure 1D Token-Packed Varlen Batch Sampling for Killer AI (Zero 2D Spatial Padding).
         Packs arbitrary board sizes directly into (Total_Tokens, 21) token streams.
         """
+        if batch_size < 1:
+            raise ValueError("Tactical batch size must be positive")
         coords = [0.0, -1.0, 1.0]
         mu = random.uniform(-0.35, 0.35)
         sigma = 1.20
@@ -234,39 +245,43 @@ class KillerReplayBuffer:
         sum_w = sum(raw_weights)
         class_probs = [w / sum_w for w in raw_weights]
 
-        n_win = int(round(batch_size * class_probs[0]))
-        n_loss = int(round(batch_size * class_probs[1]))
-        n_none = int(round(batch_size * class_probs[2]))
-
-        diff = batch_size - (n_win + n_loss + n_none)
-        if diff != 0:
-            peak_idx = int(np.argmax(class_probs))
-            if peak_idx == 0:
-                n_win += diff
-            elif peak_idx == 1:
-                n_loss += diff
-            else:
-                n_none += diff
-
         with self.lock:
             pools = (self.win_buffer, self.loss_buffer, self.none_buffer)
             sizes = tuple(map(len, pools))
-            total_valid = sum(sizes)
-            if total_valid == 0:
+            labeled_count = sum(sizes)
+            if not labeled_count and not self.policy_buffer:
                 raise ValueError("Cannot sample from an empty KillerReplayBuffer.")
 
-            # Every live slot is typed and valid. Sample its index, rather than
-            # decoding an entire class or materializing all available samples.
-            collected = [pool[i] for pool, size, quota in zip(pools, sizes, (n_win, n_loss, n_none))
-                         for i in random.sample(range(size), min(quota, size))]
-            target_count = min(batch_size, total_valid)
-            for i in random.sample(range(total_valid), target_count - len(collected)):
+            # Never backfill missing value rows with policy-only rows. Reserve
+            # at most roughly 10% (one for small batches); a labeled singleton
+            # always wins precedence over a policy-only sample.
+            policy_limit = max(1, batch_size // 10) if batch_size > 1 or not labeled_count else 0
+            n_policy = min(policy_limit, len(self.policy_buffer))
+            target_count = min(batch_size - n_policy, labeled_count)
+            quotas = [int(round(target_count * p)) for p in class_probs]
+            quotas[int(np.argmax(class_probs))] += target_count - sum(quotas)
+
+            samples = []
+            selected = []
+            start = 0
+            for pool, size, quota in zip(pools, sizes, quotas):
+                indices = random.sample(range(size), min(quota, size))
+                samples.extend(pool[i] for i in indices)
+                selected.extend(start + i for i in indices)
+                start += size
+            # Rank-select from remaining indices only, avoiding duplicates
+            # during quota backfill without scanning/materializing the pools.
+            selected.sort()
+            blocked = [index - rank for rank, index in enumerate(selected)]
+            need = target_count - len(samples)
+            for i in random.sample(range(labeled_count - len(selected)), need):
+                i += bisect_right(blocked, i)
                 for pool, size in zip(pools, sizes):
                     if i < size:
-                        collected.append(pool[i])
+                        samples.append(pool[i])
                         break
                     i -= size
-            samples = collected[:target_count]
+            samples.extend(self.policy_buffer[i] for i in random.sample(range(len(self.policy_buffer)), n_policy))
             random.shuffle(samples)
 
         tokens_list = []
@@ -324,7 +339,7 @@ class KillerReplayBuffer:
             tokens_b = np.ascontiguousarray(raw_st.reshape(cur_C, seqlen_b).T, dtype=np.float32)
             tokens_list.append(tokens_b)
 
-            outcomes_list.append(s.outcome_label)
+            outcomes_list.append(s.outcome_label if s.belief.any() else -100)
             beliefs.append(s.belief)
             targets_list.append(int(np.argmax(raw_pi.flatten())) if has_policy else -1)
 
@@ -348,6 +363,7 @@ class KillerReplayBuffer:
             "sample_indices": torch.from_numpy(np.concatenate(sample_indices_list, axis=0)).to(device=device),
             "max_seqlen": int(max_seqlen),
             "outcomes": torch.tensor(outcomes_list, dtype=torch.long, device=device),
+            "outcome_mask": torch.tensor([label >= 0 for label in outcomes_list], dtype=torch.bool, device=device),
             "outcome_targets": torch.as_tensor(np.stack(beliefs), dtype=torch.float32, device=device),
             "target_policies_packed": torch.from_numpy(np.concatenate(policies_packed_list, axis=0)).to(device=device, dtype=torch.float32),
             "candidate_mask_packed": torch.from_numpy(np.concatenate(cand_masks_packed_list, axis=0)).to(device=device, dtype=torch.bool),
@@ -361,12 +377,12 @@ class KillerReplayBuffer:
 
     def __len__(self) -> int:
         with self.lock:
-            return len(self.win_buffer) + len(self.loss_buffer) + len(self.none_buffer)
+            return sum(len(getattr(self, f"{name}_buffer")) for name in _LANES)
 
     @property
     def dedup_stats(self) -> Dict[str, Any]:
         with self.lock:
-            total_unique = len(self.win_buffer) + len(self.loss_buffer) + len(self.none_buffer)
+            total_unique = len(self)
             total_seen = self.total_inserted
             dedup_rate = (self.total_merged / max(1, total_seen + self.total_merged)) * 100.0
             return {
@@ -377,18 +393,19 @@ class KillerReplayBuffer:
                 "win_count": len(self.win_buffer),
                 "loss_count": len(self.loss_buffer),
                 "none_count": len(self.none_buffer),
+                "policy_only_count": len(self.policy_buffer),
             }
 
     def save_to_disk(self, filepath: str):
-        """Serialize typed schema 7; snapshots borrow pages until disk I/O finishes."""
+        """Serialize typed schema 8; snapshots borrow pages until disk I/O finishes."""
         path = Path(filepath)
         path.parent.mkdir(parents=True, exist_ok=True)
         with self._io_lock:
             pinned = []
             try:
                 with self.lock:
-                    data = {"schema_version": 7}
-                    for name in ("win", "loss", "none"):
+                    data = {"schema_version": _REPLAY_VERSION}
+                    for name in _LANES:
                         pool = getattr(self, f"{name}_buffer")
                         data[f"{name}_buffer"] = pool.snapshot()
                         pinned.append(pool)
@@ -408,11 +425,18 @@ class KillerReplayBuffer:
 
     def _load_typed(self, data):
         loaded = KillerReplayBuffer(self.max_capacity)
-        names = ("win", "loss", "none")
+        version = data["schema_version"]
         source_hashes = set()
-        for label, name in enumerate(names):
-            pool = KillerReplayPool.restore(KillerSample, data[f"{name}_buffer"], label,
-                                            allow_policy_only=data["schema_version"] >= 7)
+        source_count = 0
+        for name in (_LANES if version == _REPLAY_VERSION else _VALUE_LANES):
+            pool = KillerReplayPool.restore(
+                KillerSample, data[f"{name}_buffer"],
+                2 if name == "policy" else _VALUE_LANES.index(name),
+                allow_policy_only=(version == 7 and name == "none"),
+                policy_lane=(name == "policy"),
+                allow_verified_none=(version == _REPLAY_VERSION),
+            )
+            source_count += len(pool)
             pos = data.get(f"{name}_pos", 0)
             if type(pos) is not int or not (0 <= pos < max(1, len(pool))):
                 raise ValueError("Invalid tactical ring cursor")
@@ -421,7 +445,8 @@ class KillerReplayBuffer:
                 if h in source_hashes:
                     raise ValueError("Duplicate tactical state hash")
                 source_hashes.add(h)
-            if pool.capacity == getattr(loaded, f"cap_{name}"):
+            mixed = name == "none" and version == 7 and pool.has_policy_only()
+            if not mixed and pool.capacity == getattr(loaded, f"cap_{name}"):
                 # No normalization, replay quantization or ring rotation on
                 # reopening; the next eviction and seeded sample stay exact.
                 setattr(loaded, f"{name}_buffer", pool)
@@ -429,21 +454,25 @@ class KillerReplayBuffer:
                 loaded.hash_to_slot.update((h, (name, i)) for i, h in enumerate(hashes))
             else:
                 for offset in range(len(pool)):
-                    loaded._insert_to_circular_pool(pool[(pos + offset) % len(pool)], name)
+                    sample = pool[(pos + offset) % len(pool)]
+                    loaded._insert_to_circular_pool(sample, self._lane(sample))
         for field in ("total_inserted", "total_merged"):
             value = data[field]
             if type(value) is not int or value < 0:
                 raise ValueError("Invalid tactical replay count")
             setattr(loaded, field, value)
-        if loaded.total_inserted < len(loaded):
+        if loaded.total_inserted < source_count:
             raise ValueError("Invalid tactical inserted count")
         return loaded
 
     def _install_loaded(self, loaded):
         with self.lock:
-            for field in ("win_buffer","loss_buffer","none_buffer","win_pos","loss_pos",
-                          "none_pos","total_inserted","total_merged","hash_to_slot"):
-                setattr(self,field,getattr(loaded,field))
+            for name in _LANES:
+                for suffix in ("buffer", "pos"):
+                    attr = f"{name}_{suffix}"
+                    setattr(self, attr, getattr(loaded, attr))
+            for field in ("total_inserted", "total_merged", "hash_to_slot"):
+                setattr(self, field, getattr(loaded, field))
             return len(self)
 
     def load_from_disk(self, filepath: str) -> int:
@@ -456,7 +485,7 @@ class KillerReplayBuffer:
                 try:
                     data = read_replay(path, legacy_sample=KillerSample)
                     version = data.get("schema_version", 1)
-                    if version in (5, 6, 7):
+                    if version in (5, 6, 7, _REPLAY_VERSION):
                         return self._install_loaded(self._load_typed(data))
                     if version not in (1,2,3,4):
                         raise ValueError("Unknown killer replay schema")

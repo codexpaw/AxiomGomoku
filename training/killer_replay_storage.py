@@ -69,6 +69,14 @@ class KillerReplayPool(Sequence):
         key, row = self._slot(index)
         return int(self._pages[key].rows["state_hash"][row])
 
+    def has_policy_only(self):
+        """Detect mixed v7 NONE pages without unpacking whole samples."""
+        for slot in self._order[:self._length]:
+            key, row = divmod(int(slot), PAGE_ROWS)
+            if not self._pages[key].rows["belief"][row].any():
+                return True
+        return False
+
     def _allocate(self, side):
         options = self._available[side]
         if options:
@@ -159,7 +167,8 @@ class KillerReplayPool(Sequence):
         self._pinned = None
 
     @classmethod
-    def restore(cls, sample_type, data, label, *, allow_policy_only=False):
+    def restore(cls, sample_type, data, label, *, allow_policy_only=False,
+                policy_lane=False, allow_verified_none=False):
         capacity = data["capacity"]
         slots, pages = data["slots"], data["pages"]
         if type(capacity) is not int or not 1 <= capacity <= 10_000_000:
@@ -184,14 +193,24 @@ class KillerReplayPool(Sequence):
                 raise ValueError("Invalid tactical page payload")
             shown = rows[list(live[key])]
             move = shown["target_move"]
-            unlabeled = shown["belief"].sum(axis=1) == 0
-            if unlabeled.any() and (not allow_policy_only or label != 2 or
-                    np.any(unlabeled & ~(shown["has_policy"] | (move >= 0)))):
+            unlabeled = ~shown["belief"].any(axis=1)
+            if ((policy_lane and not unlabeled.all())
+                    or (unlabeled.any() and (
+                        not (policy_lane or allow_policy_only) or label != 2
+                        or np.any(unlabeled & (shown["verified"] | ~(shown["has_policy"] | (move >= 0))))
+                    ))):
                 raise ValueError("Invalid policy-only tactical sample")
-            if ((shown["outcome"] != label).any() or (label==2 and shown["verified"].any())
+            if ((shown["outcome"] != label).any()
+                    or (label == 2 and not allow_verified_none and shown["verified"].any())
                     or not np.isfinite(shown["belief"]).all() or (shown["belief"] < 0).any()
                     or not np.isfinite(shown["policy"][shown["has_policy"]]).all()):
                 raise ValueError("Invalid tactical labels or targets")
+            if allow_verified_none:
+                # v8 certified values are exact one-hot outcomes, including
+                # neutral. The upstream proof itself is the producer's job.
+                expected = np.eye(3, dtype=np.float32)[label]
+                if (shown["belief"][shown["verified"]] != expected).any():
+                    raise ValueError("Invalid certified tactical belief")
             if ((move < -1) | (move >= side*side)).any():
                 raise ValueError("Invalid tactical move index")
             selected = np.flatnonzero(move >= 0)

@@ -44,9 +44,10 @@ def _tactical_outcome_loss(logits, targets):
     """A zero soft target means policy-only, not a draw or a negative."""
     logits = logits.float()
     if targets.ndim == 1:
-        return F.cross_entropy(logits, targets)
-    targets = targets.float()
-    labeled = (targets.sum(dim=-1) > 0)
+        labeled = (targets != -100)  # cross_entropy's ignore_index
+    else:
+        targets = targets.float()
+        labeled = (targets.sum(dim=-1) > 0)
     return F.cross_entropy(logits, targets, reduction="sum") / labeled.sum().clamp_min(1)
 
 
@@ -358,7 +359,7 @@ class KillerTrainer:
         with torch.no_grad():
             pred_outcomes = torch.argmax(outcome_logits, dim=-1)
             valid_outcomes = ((outcome_targets.sum(dim=-1) > 0) if outcome_targets.ndim == 2
-                              else torch.ones_like(outcomes, dtype=torch.bool))
+                              else outcome_targets != -100)
             n_labeled = valid_outcomes.sum()
             outcome_acc = ((pred_outcomes == outcomes) & valid_outcomes).sum() / n_labeled.clamp_min(1)
             outcome_acc, outcome_count = torch.stack((outcome_acc, n_labeled)).cpu().tolist()

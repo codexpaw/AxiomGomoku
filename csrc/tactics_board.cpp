@@ -399,7 +399,7 @@ auto GeniusPastimeSolver::Impl::classify_delta(int p) -> Classes {
                         if(found)common.intersect(cut);
                         else { common=cut; found=true; }
                     });
-                    if(found){ n.kind=common.empty()?2:1; n.blockers.set(m); }
+                    if(found){ n.kind=common.empty()?2:1; n.blockers.set(m); if(dedup_enabled(5)) n.common_cut=common; }
                 }
             }
             auto& old=tc.gains[m];

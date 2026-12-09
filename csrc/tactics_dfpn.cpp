@@ -799,6 +799,13 @@ auto GeniusPastimeSolver::Impl::dfpn_or(int attacker, int depth, int max_ply, At
             dfpn_store(key, check, meta, remaining, 0, INF_PN, m, false, false, 3, false, d4_frame);
             return {0, INF_PN, m, false, false, false, 3};
         }
+        if (mode == AttackMode::Full && !touched_out && remaining >= 5 && checks.empty()) {
+            const auto k=tempo_five(attacker);
+            if (k.gain>=0) {
+                dfpn_store(key, check, meta, remaining, 0, INF_PN, k.gain, false, false, 5, false, d4_frame);
+                return {0, INF_PN, k.gain, false, false, false, 5};
+            }
+        }
         if (legal == dead_cells) {
             stats->dead_cell_prunes += legal.count();
             dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, false, false, 0, true, d4_frame);
@@ -856,12 +863,12 @@ auto GeniusPastimeSolver::Impl::dfpn_or(int attacker, int depth, int max_ply, At
                 return hit;
             };
 
-            if (certify_no_win(attacker, remaining, /*attack_turn=*/true)) {
+            if (!(dedup_enabled(3) && cone_turns == 4) && certify_no_win(attacker, remaining, /*attack_turn=*/true)) {
                 dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, true, false, 0, true, d4_frame);
                 return {INF_PN, 0, -1, true, false, false};
             }
             // Group A (horizon-free): dynamically order pairing vs component ES by utility.
-            const bool can_pair = live_windows[attacker] <= 20 && legal_n <= 36;
+            const bool can_pair = !dedup_enabled(4) && live_windows[attacker] <= 20 && legal_n <= 36;
             const bool can_es_comp = live_windows[attacker] <= 160 && legal_n <= 64;
             const bool pair_first = can_pair && (!can_es_comp ||
                 pruner_bandit.utility(reg, detail::PrunerId::HorizonPairing) >=
@@ -897,7 +904,13 @@ auto GeniusPastimeSolver::Impl::dfpn_or(int attacker, int depth, int max_ply, At
                 });
             };
             auto try_cpot = [&]() -> bool {
-                return can_cpot && run_pruner(detail::PrunerId::ComponentPot, [&] {
+                if (dedup_enabled(3) && att_turns == 4) {
+                        comp_pot = component_potential_analysis(attacker, remaining, true);
+                        return comp_pot.no_win;
+                    }
+                    if (dedup_enabled(2) && can_three && full_cone && forced < 0 &&
+                        three_goal_verdict(attacker, true) != UnqueriedThreeCut) return false;
+                    return can_cpot && run_pruner(detail::PrunerId::ComponentPot, [&] {
                     comp_pot = component_potential_analysis(attacker, remaining, /*attack_turn=*/true);
                     return std::pair{comp_pot.no_win, comp_pot.filter_gains};
                 });
@@ -911,7 +924,7 @@ auto GeniusPastimeSolver::Impl::dfpn_or(int attacker, int depth, int max_ply, At
                 dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, false, false, 0, true, d4_frame);
                 return {INF_PN, 0, -1, false, true, false};
             }
-            if (certify_no_win(attacker, remaining, /*attack_turn=*/true) ||
+            if ((!(dedup_enabled(3) && cone_turns == 4) && certify_no_win(attacker, remaining, /*attack_turn=*/true)) ||
                 ((remaining+1)/2 == 3 && three_goal_verdict(attacker, true) == 0)) {
                 dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, true, false, 0, true, d4_frame);
                 return {INF_PN, 0, -1, true, false, false};
@@ -921,7 +934,9 @@ auto GeniusPastimeSolver::Impl::dfpn_or(int attacker, int depth, int max_ply, At
                 dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, false, false, 0, true, d4_frame);
                 return {INF_PN, 0, -1, false, true, false};
             }
-            comp_pot = component_potential_analysis(attacker, remaining, /*attack_turn=*/true);
+            if (!(dedup_enabled(2) && cone_turns == 3 && full_cone && forced < 0 &&
+                  three_goal_verdict(attacker, true) != UnqueriedThreeCut))
+                comp_pot = component_potential_analysis(attacker, remaining, /*attack_turn=*/true);
             if (comp_pot.no_win) {
                 dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, true, false, 0, true, d4_frame);
                 return {INF_PN, 0, -1, true, false, false};
@@ -960,7 +975,10 @@ auto GeniusPastimeSolver::Impl::dfpn_or(int attacker, int depth, int max_ply, At
         pending_sleep_count = pending_defense_count = pending_quiet_count = pending_att_dead_count = 0;
         quiet_unclassified = false;
         defender_fork_projection = false;
-        auto gains = (limited || (full_cone && cone_turns == 3))
+        const bool exact_three_gains = dedup_enabled(2) && full_cone && cone_turns == 3 &&
+            forced < 0 && double_fours[attacker].empty() &&
+            three_goal_verdict(attacker, true) != UnqueriedThreeCut;
+        auto gains = (!exact_three_gains && (limited || (full_cone && cone_turns == 3)))
             ? bounded_gains(attacker, remaining) : legal;
         if (es_comp.has_losing_gains) {
             if (forced >= 0 && es_comp.losing_gains.has(forced)) {
@@ -1041,6 +1059,9 @@ auto GeniusPastimeSolver::Impl::dfpn_or(int attacker, int depth, int max_ply, At
                 root_orbit.intersect(pool);
             }
             const auto opp_forks = forks(defender, moves[defender][1]);
+            const auto tempo = mode == AttackMode::Full && !touched_out && opp_forks.first_fork < 0
+                ? tempo_five(defender) : TempoFive{};
+            const auto envelope = tempo.gain>=0 ? tempo_five_escape(tempo) : Moves{};
             Moves added_set;
             for (int m : fours) {
                 if (full_cone && !gains.has(m)) continue;
@@ -1063,12 +1084,18 @@ auto GeniusPastimeSolver::Impl::dfpn_or(int attacker, int depth, int max_ply, At
             if (filter_moves) threes.intersect(gains);
             if (depth==0) threes.intersect(root_orbit);
             if (opp_forks.first_fork >= 0) threes.intersect(opp_forks.proof_responses);
+            const bool delta_threes = dedup_enabled(5) && delta_full_play;
+            if (delta_threes) classify_delta(attacker);
             const int defender_four_gains = moves[defender][1].count();
             for (int m : dfpn_ordered(threes, attacker, false)) {
                 const uint32_t penalty = probe_vct_move_disproof(attacker, mode, m, cur_root_threats) ? 5 : 0;
                 bool has_fork = false;
                 Moves common_cut;
-                for_new_forks(attacker, m, [&](int follow, int, uint32_t ends) {
+                if (delta_threes) {
+                    const auto& cached = three_delta[attacker].gains[m];
+                    has_fork = cached.kind != 0;
+                    common_cut = cached.common_cut;
+                } else for_new_forks(attacker, m, [&](int follow, int, uint32_t ends) {
                     Moves cut;
                     cut.set(follow);
                     if (std::popcount(ends) == 2)
@@ -1097,6 +1124,7 @@ auto GeniusPastimeSolver::Impl::dfpn_or(int attacker, int depth, int max_ply, At
                 if (filter_moves) pending_sleep.intersect(gains);
                 if (depth == 0) pending_sleep.intersect(root_orbit);
                 if (opp_forks.first_fork >= 0) pending_sleep.intersect(opp_forks.proof_responses);
+                if (tempo.gain>=0) pending_sleep.intersect(envelope);
                 pending_sleep_count=pending_sleep.count();
                 added_set.add(pending_sleep);
             }
@@ -1117,6 +1145,19 @@ auto GeniusPastimeSolver::Impl::dfpn_or(int attacker, int depth, int max_ply, At
                     pending_quiet.intersect(opp_forks.proof_responses);
                     stats->opp_fork_prunes+=before-pending_quiet.count();
                     defender_fork_projection=true;
+                }
+                if (tempo.gain>=0) {
+                    pending_quiet.intersect(envelope);
+                    defender_fork_projection=true;
+                }
+                if (!touched_out && moves[attacker][1].empty()) {
+                    Moves escape;
+                    if (tempo_three_escape(defender,escape)) {
+                        auto preserve=moves[attacker][0];
+                        preserve.add(escape);
+                        pending_quiet.intersect(preserve);
+                        defender_fork_projection=true;
+                    }
                 }
                 pending_quiet_count=pending_quiet.count();
                 quiet_unclassified = pending_quiet_count!=0;
@@ -1458,6 +1499,13 @@ auto GeniusPastimeSolver::Impl::dfpn_and(int attacker, int depth, int max_ply, A
                 dfpn_store(key, check, meta, remaining, INF_PN, 0, df, false, false, 0, true, d4_frame);
                 return {INF_PN, 0, df, false, true, false};
             }
+            if (mode == AttackMode::Full && !touched_out) {
+                const auto k=tempo_five(defender);
+                if (k.gain>=0) {
+                    dfpn_store(key, check, meta, remaining, INF_PN, 0, k.gain, false, false, 0, true, d4_frame);
+                    return {INF_PN, 0, k.gain, false, true, false};
+                }
+            }
             if (!expensive_work_available()) return {1, 1, -1, true, true, false};
             if (adaptive_dfpn() && detail::dfpn_feature_enabled(detail::FeaturePrunerUtility)) {
                 // Tier 0: always-on O(1) horizon-free axioms.
@@ -1490,11 +1538,11 @@ auto GeniusPastimeSolver::Impl::dfpn_and(int attacker, int depth, int max_ply, A
                     return hit;
                 };
 
-                if (certify_no_win(attacker, remaining, /*attack_turn=*/false)) {
+                if (!(dedup_enabled(3) && remaining / 2 == 4) && certify_no_win(attacker, remaining, /*attack_turn=*/false)) {
                     dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, true, false, 0, true, d4_frame);
                     return {INF_PN, 0, -1, true, false, false};
                 }
-                if (has_window_refutation(attacker, remaining)) {
+                if (!dedup_enabled(1) && has_window_refutation(attacker, remaining)) {
                     ++stats->window_cut_prunes;
                     dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, true, false, 0, true, d4_frame);
                     return {INF_PN, 0, -1, true, false, false};
@@ -1508,7 +1556,7 @@ auto GeniusPastimeSolver::Impl::dfpn_and(int attacker, int depth, int max_ply, A
                 if (live_windows[attacker] <= 160 && legal_n <= 64)
                     hf_order[hf_count++] = {pruner_bandit.utility(reg, detail::PrunerId::ComponentEs),
                                             detail::PrunerId::ComponentEs};
-                if (live_windows[attacker] <= 20 && legal_n <= 36)
+                if (!dedup_enabled(4) && live_windows[attacker] <= 20 && legal_n <= 36)
                     hf_order[hf_count++] = {pruner_bandit.utility(reg, detail::PrunerId::HorizonPairing),
                                             detail::PrunerId::HorizonPairing};
                 for (int i = 1; i < hf_count; ++i)
@@ -1542,6 +1590,11 @@ auto GeniusPastimeSolver::Impl::dfpn_and(int attacker, int depth, int max_ply, A
                     });
                 };
                 auto try_cpot = [&]() -> bool {
+                    if (dedup_enabled(3) && att_turns == 4)
+                        return component_potential_analysis(attacker, remaining, false).no_win;
+                    if (dedup_enabled(2) && can_three &&
+                        three_goal_verdict(attacker, false) != UnqueriedThreeCut)
+                        return rank_three_refutation(attacker, remaining);
                     return can_cpot && run_pruner(detail::PrunerId::ComponentPot, [&] {
                         return component_potential_analysis(attacker, remaining, /*attack_turn=*/false).no_win;
                     });
@@ -1559,7 +1612,7 @@ auto GeniusPastimeSolver::Impl::dfpn_and(int attacker, int depth, int max_ply, A
                     dfpn_store(key,check,meta,remaining,INF_PN,0,-1,false,false,0,true,d4_frame);
                     return {INF_PN,0,-1,false,true,false};
                 }
-                if (certify_no_win(attacker, remaining, /*attack_turn=*/false)) {
+                if (!(dedup_enabled(3) && remaining / 2 == 4) && certify_no_win(attacker, remaining, /*attack_turn=*/false)) {
                     dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, true, false, 0, true, d4_frame);
                     return {INF_PN, 0, -1, true, false, false};
                 }
@@ -1567,7 +1620,7 @@ auto GeniusPastimeSolver::Impl::dfpn_and(int attacker, int depth, int max_ply, A
                     dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, true, false, 0, true, d4_frame);
                     return {INF_PN, 0, -1, true, false, false};
                 }
-                if (has_window_refutation(attacker, remaining)) {
+                if (!dedup_enabled(1) && has_window_refutation(attacker, remaining)) {
                     ++stats->window_cut_prunes;
                     dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, true, false, 0, true, d4_frame);
                     return {INF_PN, 0, -1, true, false, false};
@@ -1955,6 +2008,10 @@ auto GeniusPastimeSolver::Impl::extract_dfpn_proof(int attacker, int depth, int 
             return {};
         }
         const int m = entry.best_move;
+        if (mode == AttackMode::Full && entry.proved_plies==5) {
+            const auto k=tempo_five(attacker,m);
+            if (k.gain>=0) return tempo_five_proof(k);
+        }
         const bool used_def = (entry.flags & 2u) != 0;
         const int next_db = used_def ? after_defense(def_budget) : def_budget;
         std::optional<Defense> def;

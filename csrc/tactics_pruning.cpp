@@ -2,6 +2,41 @@
 
 namespace gomoku {
 
+namespace {
+struct ExchangeCut {
+    int first = -1, second = -1;
+    void add(int m, const std::array<uint32_t, MaxCells>& weight) {
+        if (first < 0 || weight[m] > weight[first]) {
+            second = first;
+            first = m;
+        } else if (second < 0 || weight[m] > weight[second]) {
+            second = m;
+        }
+    }
+    int except(int m) const { return first == m ? second : first; }
+};
+// Evaluate the actual defense, not a sum of independently maximized losses.
+template<class LinkLookup, class Windows, class Legal>
+bool exchange_dead(int p, int m, int b, int t, uint32_t after_gain,
+                   uint32_t cut_base, const LinkLookup& links,
+                   const Windows& windows, const Legal& legal) {
+    if (b < 0 || b == m || !legal.has(b)) return false;
+    uint32_t removed = cut_base;
+    for (const auto& link : links(m)) {
+        const auto w = windows[link.window];
+        if (w.stones[1-p]) continue;
+        const int gap = 5 - w.stones[p];
+        if (gap > t || gap < 1) continue;
+        for (unsigned e = w.empty; e; e &= e - 1) {
+            if (w.cells[std::countr_zero(e)] != b) continue;
+            removed += (1u << (5-gap)) * (gap == t && t < 6 ? 2u : 1u);
+            break;
+        }
+    }
+    return removed <= after_gain && after_gain - removed < 16u;
+}
+}
+
 auto GeniusPastimeSolver::Impl::potential_no_win(int p, int remaining, bool attack_turn) -> bool {
         const int att_turns = attack_turn ? (remaining + 1) / 2 : remaining / 2;
         if (att_turns <= 0) {
@@ -140,6 +175,10 @@ auto GeniusPastimeSolver::Impl::horizon_free_pairing_disproof(int attacker, bool
             return true;
         }
         if (!attack_turn && component_es_horizon_free(attacker, false).no_win) return true;
+        if (dedup_enabled(4)) {
+            if (!attack_turn || live_windows[attacker] > 20 || legal.count() > 36) return false;
+            return component_es_horizon_free(attacker, true).no_win;
+        }
         return exact_pairing_disproof(attacker);
     }
 
@@ -202,8 +241,103 @@ auto GeniusPastimeSolver::Impl::component_es_horizon_free(int attacker, bool att
             c_max_inc[r] = std::max(c_max_inc[r], cell_wt[m]);
         }
         int failed_I = 0, failed_root = -1;
+        auto paired_component_holds = [&](int root) {
+            // Disjoint pairs are a separate response game. All uncovered edges
+            // lose their paired vertices optimistically for Maker. Recompute
+            // incidence and weights in that projected game after each pair.
+            struct Edge { uint64_t mask; unsigned wt; };
+            std::array<Edge, 160> edges;
+            std::array<int, MaxCells> bits;
+            int nbits = 0, ne = 0;
+            auto cells = touched;
+            for (int m; (m = cells.pop()) >= 0;)
+                if (find(m) == root) bits[m] = nbits++;
+            if (nbits < 2 || nbits > 64) return false;
+            for (int i = 0; i < nw; ++i) {
+                const auto& w = wlist[i];
+                const auto& g = (*windows.geom)[w.id];
+                if (find(g.cells[std::countr_zero(unsigned(w.empty))]) != root) continue;
+                uint64_t em = 0;
+                for (unsigned z = w.empty; z; z &= z - 1)
+                    em |= uint64_t{1} << bits[g.cells[std::countr_zero(z)]];
+                if (std::has_single_bit(em)) return false;
+                edges[ne++] = {em, w.wt};
+            }
+            for (int k = 0; k <= 4; ++k) {
+                std::array<unsigned, 64> incidence{};
+                unsigned total = 0, peak = 0;
+                for (int i = 0; i < ne; ++i) {
+                    const auto e = edges[i];
+                    if (!e.wt) continue;
+                    if (!e.mask) return false;
+                    total += e.wt;
+                    for (auto z = e.mask; z; z &= z - 1) {
+                        const auto b = std::countr_zero(z);
+                        peak = std::max(peak, incidence[b] += e.wt);
+                    }
+                }
+                // This component must hold even if Maker enters it first.
+                // The first move increases potential by at most peak;
+                // Defender's max-weight reply then prevents increase.
+                if (total + peak < 32u) return true;
+                if (k == 4) break;
+                int best = 0;
+                uint64_t pair = 0;
+                for (int i = 0; i < ne; ++i) {
+                    const auto e = edges[i];
+                    if (!e.wt || std::popcount(e.mask) != 2) continue;
+                    unsigned shared = 0;
+                    for (int j = 0; j < ne; ++j)
+                        if ((edges[j].mask & e.mask) == e.mask) shared += edges[j].wt;
+                    const auto u = std::countr_zero(e.mask);
+                    const auto v = std::countr_zero(e.mask & (e.mask - 1));
+                    const int delta = int(3 * shared) - int(incidence[u] + incidence[v]);
+                    if (delta > best) { best = delta; pair = e.mask; }
+                }
+                if (!pair) break;
+                for (int i = 0; i < ne; ++i) {
+                    auto& e = edges[i];
+                    if ((e.mask & pair) == pair) e.wt = 0;
+                    else if (e.mask & pair) { e.mask &= ~pair; e.wt *= 2; }
+                }
+            }
+            return false;
+        };
         for (int r; (r = roots.pop()) >= 0;) {
-            if (c_pot[r] + c_max_inc[r] >= 32u) { ++failed_I; failed_root = r; }
+            if (c_pot[r] + c_max_inc[r] < 32u) continue;
+            // Shortcut cases that are already cheap under ordinary ES.
+            if (c_pot[r] >= 32u && paired_component_holds(r)) continue;
+            if (dedup_enabled(4)) {
+                std::array<uint64_t, 20> edges{};
+                std::array<int,18> cell{};
+                int n_edges = 0, n_bits = 0;
+                bool fits = true;
+                for (int i = 0; i < nw && fits; ++i) {
+                    const auto& lw = wlist[i];
+                    const auto& g = (*windows.geom)[lw.id];
+                    if (find(g.cells[std::countr_zero(unsigned(lw.empty))]) != r) continue;
+                    if (n_edges == 20 || std::popcount(unsigned(lw.empty)) < 2) {
+                        fits = false;
+                        break;
+                    }
+                    uint64_t mask = 0;
+                    for (unsigned e = lw.empty; e; e &= e-1) {
+                        const int m = g.cells[std::countr_zero(e)];
+                        const int j = int(std::find(cell.begin(), cell.begin()+n_bits, m) - cell.begin());
+                        if (j == n_bits) {
+                            if (n_bits == 18) { fits = false; break; }
+                            cell[n_bits++] = m;
+                        }
+                        mask |= uint64_t{1} << j;
+                    }
+                    edges[n_edges++] = mask;
+                }
+                int budget = 64;
+                if (fits && detail::pairing_cover({edges.data(), size_t(n_edges)},
+                      (uint32_t{1} << n_edges) - 1u, 0, budget)) continue;
+            }
+            ++failed_I;
+            failed_root = r;
         }
         if (failed_I == 0 || (!attack_turn && failed_I == 1 && c_pot[failed_root] < 32u)) {
             ++stats->es_horizon_free_prunes;
@@ -211,8 +345,33 @@ auto GeniusPastimeSolver::Impl::component_es_horizon_free(int attacker, bool att
         }
         if (attack_turn && failed_I == 1) {
             ComponentEsResult out{false, false, {}};
+            ExchangeCut cut;
+            const bool exchange = moves[attacker][2].empty();
+            if (exchange) {
+                auto cells = touched;
+                for (int b; (b = cells.pop()) >= 0;)
+                    if (find(b) == failed_root) cut.add(b, cell_wt);
+            }
+            const auto linked = [&](int cell) { return links(cell); };
             for (int m; (m = touched.pop()) >= 0;) {
-                if (find(m) == failed_root && c_pot[failed_root] + cell_wt[m] < 32u) {
+                if (find(m) != failed_root) continue;
+                const auto after_gain = c_pot[failed_root] + cell_wt[m];
+                bool dead = after_gain < 32u;
+                if (!dead && exchange && !double_fours[attacker].has(m)) {
+                    const int top = cut.except(m);
+                    const auto test = [&](int b) {
+                        return b >= 0 && b != m && find(b) == failed_root &&
+                            uint64_t(after_gain) < 16ull + cell_wt[b] + cell_wt[m] &&
+                            exchange_dead(attacker, m, b, 6, after_gain,
+                                          cell_wt[b], linked, windows, legal);
+                    };
+                    dead = test(top);
+                    if (!dead && moves[attacker][1].has(m)) {
+                        const int b = endpoints(attacker, m).first;
+                        if (b != top) dead = test(b);
+                    }
+                }
+                if (dead) {
                     out.losing_gains.set(m);
                     out.has_losing_gains = true;
                 }
@@ -271,6 +430,7 @@ auto GeniusPastimeSolver::Impl::component_potential_analysis(int p, int remainin
         };
         std::array<uint32_t, MaxCells> cell_cut{}, cell_gain{};
         Moves touched;
+        std::array<uint32_t, MaxCells> cell_cut_prev{};
         for (int i = 0; i < nw; ++i) {
             const auto& cw = wlist[i];
             const auto& g = (*windows.geom)[cw.id];
@@ -282,6 +442,7 @@ auto GeniusPastimeSolver::Impl::component_potential_analysis(int p, int remainin
                 touched.set(m);
                 cell_cut[m] += wt;
                 cell_gain[m] += g_inc;
+                if (attack_turn && cw.gap < t) cell_cut_prev[m] += wt;
                 if (first_cell < 0) first_cell = m;
                 else unite(first_cell, m);
             }
@@ -322,8 +483,36 @@ auto GeniusPastimeSolver::Impl::component_potential_analysis(int p, int remainin
         }
         if (attack_turn && all_hold1_prev) {
             ComponentPotResult out{false, true, {}};
+            std::array<ExchangeCut, MaxCells> cuts;
+            const bool exchange = moves[p][2].empty();
+            if (exchange) {
+                auto cells = touched;
+                for (int b; (b = cells.pop()) >= 0;) {
+                    const int r = find(b);
+                    if (live_roots.has(r)) cuts[r].add(b, cell_cut_prev);
+                }
+            }
+            const auto linked = [&](int cell) { return links(cell); };
             for (int m; (m = touched.pop()) >= 0;) {
-                if (live_roots.has(find(m))) out.live_gains.set(m);
+                const int r = find(m);
+                if (!live_roots.has(r)) continue;
+                if (dedup_enabled(3) && t == 4 && c_prev[r] + cell_gain[m] < 32u) continue;
+                if (exchange && !double_fours[p].has(m)) {
+                    const auto after_gain = c_prev[r] + cell_gain[m];
+                    const int top = cuts[r].except(m);
+                    const auto test = [&](int b) {
+                        return b >= 0 && b != m && find(b) == r &&
+                            uint64_t(after_gain) < 16ull + cell_cut_prev[b] + cell_gain[m] &&
+                            exchange_dead(p, m, b, t, after_gain,
+                                          cell_cut_prev[b], linked, windows, legal);
+                    };
+                    if (test(top)) continue;
+                    if (moves[p][1].has(m)) {
+                        const int b = endpoints(p, m).first;
+                        if (b != top && test(b)) continue;
+                    }
+                }
+                out.live_gains.set(m);
             }
             return out;
         }
@@ -331,7 +520,7 @@ auto GeniusPastimeSolver::Impl::component_potential_analysis(int p, int remainin
     }
 
 auto GeniusPastimeSolver::Impl::rank_three_gains(Moves gains, int p, int plies) -> Moves {
-        if ((plies + 1) / 2 != 3 || gains.count() < 12) return gains;
+        if ((plies + 1) / 2 != 3 || (!dedup_enabled(2) && gains.count() < 12)) return gains;
         if (eligible_windows(p, 0) > ThreeGoalCapacity) return gains;
         auto& memo = three_memo(p);
         if (!memo.gain_ready) {

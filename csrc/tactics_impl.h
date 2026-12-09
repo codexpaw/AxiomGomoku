@@ -744,7 +744,7 @@ struct GeniusPastimeSolver::Impl {
     std::array<bool, 2> line_three_tracking{};
     struct ThreeDelta {
         struct Gain {
-            Moves blockers;
+            Moves blockers, common_cut;
             uint8_t kind=0;
         };
         std::vector<Gain> gains;
@@ -1615,6 +1615,9 @@ struct GeniusPastimeSolver::Impl {
         return {};
     }
 
+    // Production includes all six audited pruning deduplications.
+    static constexpr bool dedup_enabled(unsigned) { return true; }
+
     bool has_window_refutation(int p, int plies) const {
         // Defender to move. Every winning five needs at most this many
         // future attacker stones. A single defender move can kill all such windows.
@@ -1783,12 +1786,23 @@ struct GeniusPastimeSolver::Impl {
                 entry.gain_checked.set(m);
                 if (plan) {
                     entry.gain_wins.set(m);
-                    entry.witness = bit | plan;
-                    break;
+                    if (!entry.witness) entry.witness = bit | plan;
+                    if (!dedup_enabled(2) || !attack_turn) break;
                 }
             }
             entry.witness_ready = true;
             entry.attack = entry.witness != 0;
+        }
+        if (attack_turn && dedup_enabled(2) && !entry.gain_ready) {
+            entry.active = projection.active;
+            entry.pass_wins = projection.graph.can_win_after_pass();
+            for (int i = 0; i < projection.size; ++i) {
+                const int m = projection.cell[i];
+                if (!entry.gain_checked.has(m) &&
+                    projection.graph.plan_after_gain(uint64_t{1} << i))
+                    entry.gain_wins.set(m);
+            }
+            entry.gain_ready = true;
         }
         if (attack_turn) return entry.attack;
         const auto defense = projection.graph.defense_cut_from_support(entry.witness);
@@ -2326,6 +2340,13 @@ struct GeniusPastimeSolver::Impl {
         const int defender = 1 - attacker;
         if (!moves[attacker][2].empty() || !moves[attacker][1].empty() || moves[defender][0].empty())
             return false;
+        if (dedup_enabled(5) && delta_full_play) {
+            auto multis = classify_delta(defender).multi_three;
+            multis.intersect(fast_three_candidates(defender));
+            if (multis.empty()) return false;
+            ++stats->def_double_three_prunes;
+            return true;
+        }
         auto threes = fast_three_candidates(defender);
         threes.remove(moves[defender][1]);
         for (int m; (m = threes.pop()) >= 0;) {
@@ -2394,6 +2415,15 @@ struct GeniusPastimeSolver::Impl {
     ComponentPotResult component_potential_analysis(int p, int remaining, bool attack_turn);
 
     bool certify_no_win(int p, int remaining, bool attack_turn, bool structural = false) {
+        if (dedup_enabled(6) && (attack_turn ? (remaining + 1)/2 : remaining/2) == 2) {
+            const auto& singles = moves[p][2];
+            if (attack_turn) return singles.empty() && double_fours[p].empty();
+            if (singles.multiple()) return false;
+            const auto threat = forks(p, double_fours[p]);
+            if (threat.first_fork < 0) return true;
+            return singles.empty() ? !threat.proof_responses.empty()
+                : threat.proof_responses.has(singles.first());
+        }
         if (potential_no_win(p, remaining, attack_turn)) return true;
         if (!structural || Clock::now() >= deadline) return false;
         const int att_turns = attack_turn ? (remaining + 1) / 2 : remaining / 2;
@@ -2713,6 +2743,70 @@ struct GeniusPastimeSolver::Impl {
         return proof;
     }
 
+    // Freestyle full-search theorem: scripted forced five-ply VCF.
+    struct TempoFive { int gain=-1, block=-1, fork=-1, end1=-1, end2=-1; };
+    TempoFive tempo_five(int p, int required=-1) {
+        if (!moves[0][2].empty() || !moves[1][2].empty()) return {};
+        auto candidates=moves[p][1];
+        candidates.remove(double_fours[p]);
+        for (int m; (m=candidates.pop())>=0;) {
+            if (required>=0 && required!=m) continue;
+            Moves follows;
+            for_new_forks(p,m,[&](int f,int,uint32_t){ follows.set(f); });
+            if (follows.empty()) continue;
+            ScopedMove attack(*this,m,p);
+            const auto wins=moves[p][2];
+            const int b=wins.first();
+            if (b<0 || wins.multiple() || !moves[1-p][2].empty()) continue;
+            ScopedMove defense(*this,b,1-p);
+            const auto counter=moves[1-p][2];
+            if (counter.multiple()) continue;
+            for (int f; (f=follows.pop())>=0;) {
+                if (!legal.has(f) || !double_fours[p].has(f) ||
+                    (!counter.empty() && counter.first()!=f)) continue;
+                ScopedMove fork(*this,f,p);
+                if (!moves[1-p][2].empty()) continue;
+                auto ends=moves[p][2];
+                const int e1=ends.pop(), e2=ends.pop();
+                if (e2>=0) return {m,b,f,e1,e2};
+            }
+        }
+        return {};
+    }
+    Moves tempo_five_escape(const TempoFive& k) const {
+        // Adding an opponent stone outside the five witness squares only
+        // destroys their own threats, or creates a counter at the forced
+        // block. Cover every window the latter could use.
+        auto out=window_footprints[k.block];
+        out.set(k.gain); out.set(k.block); out.set(k.fork);
+        out.set(k.end1); out.set(k.end2);
+        return out;
+    }
+    bool tempo_three_escape(int p, Moves& escape) {
+        auto threes=fast_three_candidates(p);
+        threes.remove(moves[p][1]);
+        for (int m; (m=threes.pop())>=0;) {
+            bool first=true;
+            Moves common, footprint;
+            footprint.set(m);
+            for_new_forks(p,m,[&](int f,int,uint32_t ends){
+                Moves cut;
+                cut.set(f);
+                footprint.set(f);
+                const bool two=std::popcount(ends)==2;
+                for (;ends;ends&=ends-1) {
+                    const int e=f+endpoint_offsets[std::countr_zero(ends)];
+                    footprint.set(e);
+                    if (two) cut.set(e);
+                }
+                if (first) { common=cut; first=false; }
+                else common.intersect(cut);
+            });
+            if (!first && common.empty()) { escape=footprint; return true; }
+        }
+        return false;
+    }
+
     static Proof combine(int m, Defense&& defense) {
         auto proof = make_proof(m, 1 + defense.plies, "forcing_move");
         proof->responses = std::move(defense.replies);
@@ -2726,6 +2820,19 @@ struct GeniusPastimeSolver::Impl {
                                             proof->subtree_nodes + child->subtree_nodes);
         }
         return proof;
+    }
+
+    Proof tempo_five_proof(const TempoFive& k) {
+        Defense tail;
+        tail.plies=2;
+        tail.replies.emplace_back(k.end1,make_proof(k.end2,1,"five"));
+        tail.replies.emplace_back(k.end2,make_proof(k.end1,1,"five"));
+        tail.skipped_move=k.end1;
+        Defense first;
+        first.plies=4;
+        first.replies.emplace_back(k.block,combine(k.fork,std::move(tail)));
+        first.skipped_move=k.block;
+        return combine(k.gain,std::move(first));
     }
 
     // Appendix D-3: Strictly validated VCF support extraction (including defender
@@ -3168,7 +3275,7 @@ struct GeniusPastimeSolver::Impl {
                 (horizon_free_pairing_disproof(attacker, false) ||
                  component_potential_analysis(attacker, remaining, false).no_win))
                 return std::nullopt;
-            if (has_window_refutation(attacker, remaining)) {
+            if ((!dedup_enabled(1) || trace_touched) && has_window_refutation(attacker, remaining)) {
                 ++stats->window_cut_prunes;
                 return std::nullopt;
             }

@@ -54,6 +54,7 @@ killer_mcgs = KillerMCGS(killer_model, device=device)
 
 loaded_step = 0
 WEB_POLICY_PRIOR = 0.75
+WEB_PLAY_SIMULATIONS = 1400
 _last_killer_mtime = 0.0
 
 def reload_killer_weights():
@@ -112,9 +113,16 @@ current_board = GomokuBoard(size=15)
 human_player = GomokuBoard.BLACK  # Black plays first
 current_ai_mode = "mcts"  # 'heuristic' or 'mcts'
 current_proven_black = None
+current_play_simulations = WEB_PLAY_SIMULATIONS
+current_policy_prior = WEB_POLICY_PRIOR
 
 
-class MoveRequest(BaseModel):
+class PlaySearchSettings(BaseModel):
+    simulations: Optional[int] = Field(None, ge=1, le=100000)
+    policy_prior: Optional[float] = Field(None, ge=0.0, le=1.0, allow_inf_nan=False)
+
+
+class MoveRequest(PlaySearchSettings):
     row: int
     col: int
 
@@ -126,7 +134,7 @@ class AnalysisRequest(BaseModel):
     rule: Literal["freestyle", "standard", "renju"] = "freestyle"
 
 
-class ResetRequest(BaseModel):
+class ResetRequest(PlaySearchSettings):
     size: int = Field(15, ge=5, le=25)
     human_color: str = "black"  # 'black' or 'white'
     ai_mode: Literal["mcts", "heuristic"] = "mcts"
@@ -134,6 +142,14 @@ class ResetRequest(BaseModel):
 
 
 board_lock = startup_inference_lock
+
+
+def _apply_play_settings(req: PlaySearchSettings) -> None:
+    global current_play_simulations, current_policy_prior
+    if req.simulations is not None:
+        current_play_simulations = req.simulations
+    if req.policy_prior is not None:
+        current_policy_prior = req.policy_prior
 
 
 @app.get("/")
@@ -172,6 +188,7 @@ def reset_game(req: ResetRequest):
         current_proven_black = None
         human_player = GomokuBoard.BLACK if req.human_color == "black" else GomokuBoard.WHITE
         current_ai_mode = req.ai_mode if req.rule == "freestyle" else "mcts"
+        _apply_play_settings(req)
 
         ai_move_info = None
         # If human chose White, AI plays first move as Black
@@ -193,6 +210,8 @@ def play_human_move(req: MoveRequest):
 
         if not current_board.is_legal_move(req.row, req.col):
             raise HTTPException(status_code=400, detail=f"Illegal move at ({req.row}, {req.col})")
+
+        _apply_play_settings(req)
 
         # 1. Play human move
         current_board.step(req.row, req.col)
@@ -467,8 +486,8 @@ def _execute_ai_move() -> Dict[str, Any]:
         else:
             searched = True
             action_probs, winrate_val, ownership_map, _ = mcts.search(
-                current_board, num_simulations=1400, temperature=0.0, target_size=size,
-                anneal_lambda=WEB_POLICY_PRIOR, batch_k=16
+                current_board, num_simulations=current_play_simulations, temperature=0.0, target_size=size,
+                anneal_lambda=current_policy_prior, batch_k=16
             )
 
             best_idx = int(np.argmax(action_probs))
@@ -495,6 +514,8 @@ def _execute_ai_move() -> Dict[str, Any]:
             "policy_heatmap": action_probs.reshape(size, size).tolist(),
             "ownership": nn_analysis.get("ownership", ownership_map.tolist()),
             "ai_type": f"KataGo MCGS (Step: {loaded_step})",
+            "simulations": current_play_simulations if searched and current_board.rule == "freestyle" else None,
+            "policy_prior": current_policy_prior if searched and current_board.rule == "freestyle" else None,
         }
 
 
@@ -522,6 +543,8 @@ def _build_state_response(precomputed_analysis: Optional[Dict[str, Any]] = None)
         "current_player": int(current_board.current_player),
         "human_player": int(human_player),
         "ai_mode": current_ai_mode,
+        "rule": current_board.rule,
+        "play_search": {"simulations": current_play_simulations, "policy_prior": current_policy_prior},
         "last_move": [int(x) for x in current_board.last_move] if current_board.last_move is not None else None,
         "move_history": [[int(r), int(c)] for r, c in current_board.move_history],
         "is_game_over": bool(current_board.is_game_over),

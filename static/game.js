@@ -4,7 +4,7 @@
  * - Canvas 2D Board Rendering with Realistic 3D Stone Shading
  * - Real-time AI Heatmap (Policy Probs) & Ownership Territory Overlay
  * - Live Winrate Bar Gauge & Status Updates
- * - Chart.js Multi-Task Training Curves Dashboard
+ * - Canvas Multi-Task Training Curves Dashboard
  */
 
 document.addEventListener("DOMContentLoaded", () => {
@@ -32,12 +32,13 @@ document.addEventListener("DOMContentLoaded", () => {
     let hoveredCandidate = null;
 
     let showHeatmap = true;
-    let showOwnership = true;
-    let showNextLoc = true;
+    let showOwnership = false;
+    let showNextLoc = false;
 
     // Layout constants
     let cellSize = 36;
     let padding = 30;
+    let boardLogicalSize = 564;
 
     // UI Elements
     const winrateBlackEl = document.getElementById("winrate-black");
@@ -67,9 +68,21 @@ document.addEventListener("DOMContentLoaded", () => {
             cellSize = Math.max(20, Math.floor(520 / Math.max(1, boardSize)));
         }
         padding = 30;
-        const totalSize = (boardSize - 1) * cellSize + padding * 2;
-        canvas.width = totalSize;
-        canvas.height = totalSize;
+        boardLogicalSize = (boardSize - 1) * cellSize + padding * 2;
+        syncBoardResolution();
+    }
+
+    function syncBoardResolution() {
+        const rect = canvas.getBoundingClientRect();
+        // Supersample even on 1x screens and preserve logical coordinates.
+        const pixelSize = Math.max(1, Math.ceil((rect.width || boardLogicalSize) *
+            Math.max(2, window.devicePixelRatio || 1)));
+        if (canvas.width !== pixelSize || canvas.height !== pixelSize) {
+            canvas.width = pixelSize;
+            canvas.height = pixelSize;
+        }
+        const scale = pixelSize / boardLogicalSize;
+        ctx.setTransform(scale, 0, 0, scale, 0, 0);
     }
 
     function initBoardGrid() {
@@ -81,10 +94,11 @@ document.addEventListener("DOMContentLoaded", () => {
     // =========================================================================
 
     function renderBoard() {
-        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        syncBoardResolution();
+        ctx.clearRect(0, 0, boardLogicalSize, boardLogicalSize);
 
         // 1. Draw Grid Lines
-        ctx.strokeStyle = "#5c3c1e";
+        ctx.strokeStyle = getComputedStyle(document.documentElement).getPropertyValue("--board-line").trim();
         ctx.lineWidth = 1.5;
 
         for (let i = 0; i < boardSize; i++) {
@@ -103,6 +117,18 @@ document.addEventListener("DOMContentLoaded", () => {
             ctx.stroke();
         }
 
+        ctx.save();
+        ctx.fillStyle = "#6d583e";
+        ctx.font = canvasFont(11,"Consolas, monospace");
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        for (let i=0; i<boardSize; i++) {
+            const pos = padding+i*cellSize;
+            ctx.fillText(String.fromCharCode(65+i), pos, padding-15);
+            ctx.fillText(String(boardSize-i), padding-16, pos);
+        }
+        ctx.restore();
+
         // 2. Draw Star Points (星位)
         let starPoints = [];
         if (boardSize === 19) starPoints = [3, 9, 15];
@@ -110,7 +136,7 @@ document.addEventListener("DOMContentLoaded", () => {
         else if (boardSize === 9) starPoints = [2, 4, 6];
         else if (boardSize >= 9) starPoints = [Math.floor(boardSize / 2)];
 
-        ctx.fillStyle = "#5c3c1e";
+        ctx.fillStyle = getComputedStyle(document.documentElement).getPropertyValue("--board-line").trim();
         for (let r of starPoints) {
             for (let c of starPoints) {
                 const x = padding + c * cellSize;
@@ -262,7 +288,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
                         // Probability text
                         ctx.fillStyle = "#ffffff";
-                        ctx.font = isTop ? "bold 11px sans-serif" : "bold 10px sans-serif";
+                        ctx.font = canvasFont(isTop?11:10,"sans-serif",true);
                         ctx.textAlign = "center";
                         ctx.textBaseline = "middle";
                         ctx.fillText(`${(prob * 100).toFixed(0)}%`, x, y);
@@ -306,7 +332,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
                     // Probability text
                     ctx.fillStyle = "#ffffff";
-                    ctx.font = isBest ? "bold 11px sans-serif" : "bold 10px sans-serif";
+                    ctx.font = canvasFont(isBest?11:10,"sans-serif",true);
                     ctx.textAlign = "center";
                     ctx.textBaseline = "middle";
                     const pct = Math.round(cand.prob * 100);
@@ -337,7 +363,7 @@ document.addEventListener("DOMContentLoaded", () => {
                 ctx.stroke();
 
                 ctx.fillStyle = step.player === 1 ? "#f8fafc" : "#0f172a";
-                ctx.font = "bold 11px sans-serif";
+                ctx.font = canvasFont(11,"sans-serif",true);
                 ctx.textAlign = "center";
                 ctx.textBaseline = "middle";
                 ctx.fillText(`${step.ply}`, x, y);
@@ -420,12 +446,31 @@ document.addEventListener("DOMContentLoaded", () => {
     // =========================================================================
 
     let isSubmitting = false;
+    const playSims = document.getElementById("play-simulations");
+    const playPrior = document.getElementById("play-policy-prior");
+    let playSettingsSupported = false, playRule = "freestyle";
+    function refreshPlaySettings() {
+        const isMcts=document.getElementById("btn-ai-mcts").classList.contains("active");
+        const enabled=playSettingsSupported&&isMcts&&playRule==="freestyle"&&!isSubmitting;
+        playSims.disabled=playPrior.disabled=!enabled;
+        document.getElementById("play-policy-value").textContent=playPrior.value+"%";
+        document.getElementById("play-prior-spatial").textContent="空间先验 "+(100-Number(playPrior.value))+"%";
+        document.getElementById("play-settings-status").textContent=!playSettingsSupported?"重启服务后启用":!isMcts||playRule!=="freestyle"?"仅自由规则神经网络对弈使用":"下一次 AI 搜索生效";
+    }
+    function playSearchPayload() {
+        if(!playSettingsSupported)return {};
+        const n=Number(playSims.value);
+        if(!Number.isInteger(n)||n<1||n>100000)throw new Error("模拟次数必须为 1–100000 的整数");
+        return {simulations:n,policy_prior:Number(playPrior.value)/100};
+    }
+    playPrior.addEventListener("input",refreshPlaySettings);
+    playSims.addEventListener("change",()=>{if(!playSims.checkValidity()){playSims.reportValidity();playSims.value=String(Math.max(1,Math.min(100000,Math.round(Number(playSims.value)||1400))));}});
     canvas.addEventListener("click", async (e) => {
         if (isGameOver || currentPlayer !== humanPlayer || isSubmitting) return;
 
         const rect = canvas.getBoundingClientRect();
-        const scaleX = canvas.width / (rect.width || canvas.width);
-        const scaleY = canvas.height / (rect.height || canvas.height);
+        const scaleX = boardLogicalSize / (rect.width || boardLogicalSize);
+        const scaleY = boardLogicalSize / (rect.height || boardLogicalSize);
         const mouseX = (e.clientX - rect.left) * scaleX;
         const mouseY = (e.clientY - rect.top) * scaleY;
 
@@ -436,25 +481,34 @@ document.addEventListener("DOMContentLoaded", () => {
 
         if (row >= 0 && row < boardSize && col >= 0 && col < boardSize && cellVal === 0) {
             isSubmitting = true;
+            refreshPlaySettings();
+            const buttons=[...document.querySelectorAll(".sidebar .opt-btn,#btn-new-game")];buttons.forEach(b=>b.disabled=true);
             statusBannerEl.innerText = "🤖 AI 思考中...";
             try {
                 const resp = await fetch("/api/move", {
                     method: "POST",
                     headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ row, col }),
+                    body: JSON.stringify({ row, col, ...playSearchPayload() }),
                 });
                 const data = await resp.json();
+                if (!resp.ok) throw new Error(data.detail || "落子失败");
                 handleStateUpdate(data);
             } catch (err) {
                 console.error("Move error:", err);
                 statusBannerEl.innerText = "⚠️ 网络或操作异常";
             } finally {
-                isSubmitting = false;
+                isSubmitting = false; buttons.forEach(b=>b.disabled=false); refreshPlaySettings();
             }
         }
     });
 
     async function resetGame() {
+        if(isSubmitting)return;
+        isSubmitting=true;
+        refreshPlaySettings();
+        const buttons=[...document.querySelectorAll(".sidebar .opt-btn,#btn-new-game")];
+        buttons.forEach(b=>b.disabled=true);
+        positionRevision+=1;
         const humanColor = document.getElementById("btn-color-black").classList.contains("active") ? "black" : "white";
         const aiMode = document.getElementById("btn-ai-heuristic").classList.contains("active") ? "heuristic" : "mcts";
         statusBannerEl.innerText = "🔄 游戏重置中...";
@@ -463,13 +517,16 @@ document.addEventListener("DOMContentLoaded", () => {
             const resp = await fetch("/api/reset", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ size: boardSize, human_color: humanColor, ai_mode: aiMode }),
+                body: JSON.stringify({ size: boardSize, human_color: humanColor, ai_mode: aiMode, ...playSearchPayload() }),
             });
             const data = await resp.json();
+            if (!resp.ok) throw new Error(data.detail || "重置失败");
             handleStateUpdate(data);
         } catch (err) {
             console.error("Reset error:", err);
-        }
+            statusBannerEl.textContent=err.message;
+            try{const resp=await fetch("/api/state");if(resp.ok)handleStateUpdate(await resp.json());}catch(_){}
+        } finally {isSubmitting=false;buttons.forEach(b=>b.disabled=false);refreshPlaySettings();}
     }
 
     function updateWinrateBar(wdlBlack, fallbackWinrate) {
@@ -526,9 +583,33 @@ document.addEventListener("DOMContentLoaded", () => {
             document.getElementById("btn-ai-mcts").classList.toggle("active", data.ai_mode === "mcts");
             document.getElementById("btn-ai-heuristic").classList.toggle("active", data.ai_mode === "heuristic");
         }
+        playRule=data.rule||"freestyle";
+        playSettingsSupported=Boolean(data.play_search);
+        if(playSettingsSupported){
+            playSims.value=String(data.play_search.simulations);
+            playPrior.value=String(Math.round(data.play_search.policy_prior*100));
+        }
+        refreshPlaySettings();
         lastMove = data.last_move;
         moveHistory = Array.isArray(data.move_history) ? data.move_history : [];
         isGameOver = Boolean(data.is_game_over);
+        document.getElementById("board-size-label").textContent = boardSize+" × "+boardSize;
+        document.getElementById("move-count-label").textContent = moveHistory.length+" 手";
+        const history = document.getElementById("move-history-list");
+        history.replaceChildren();
+        if (!moveHistory.length) history.textContent = "尚未落子";
+        for (let i=0; i<moveHistory.length; i+=2) {
+            const row=document.createElement("div"); row.className="move-pair";
+            const num=document.createElement("span"); num.textContent=String(i/2+1).padStart(2,"0");
+            row.append(num);
+            for(const m of moveHistory.slice(i,i+2)){
+                const cell=document.createElement("b");
+                cell.textContent=Array.isArray(m)?formatCoord(m[0],m[1]):"—";
+                row.append(cell);
+            }
+            history.append(row);
+        }
+        history.scrollTop=history.scrollHeight;
         killerOverlay = null;
         pvOverlay = null;
         hoveredCandidate = null;
@@ -589,6 +670,7 @@ document.addEventListener("DOMContentLoaded", () => {
         const btn = document.getElementById(`btn-size-${sz}`);
         if (btn) {
             btn.addEventListener("click", () => {
+                if(isSubmitting)return;
                 updateSizeButtons(sz);
                 boardSize = sz;
                 initBoardGrid();
@@ -599,30 +681,35 @@ document.addEventListener("DOMContentLoaded", () => {
     });
 
     document.getElementById("btn-color-black").addEventListener("click", (e) => {
+        if(isSubmitting)return;
         document.getElementById("btn-color-white").classList.remove("active");
         e.target.classList.add("active");
         resetGame();
     });
 
     document.getElementById("btn-color-white").addEventListener("click", (e) => {
+        if(isSubmitting)return;
         document.getElementById("btn-color-black").classList.remove("active");
         e.target.classList.add("active");
         resetGame();
     });
 
     document.getElementById("btn-ai-heuristic").addEventListener("click", (e) => {
+        if(isSubmitting)return;
         document.getElementById("btn-ai-mcts").classList.remove("active");
         e.target.classList.add("active");
         resetGame();
     });
 
     document.getElementById("btn-ai-mcts").addEventListener("click", (e) => {
+        if(isSubmitting)return;
         document.getElementById("btn-ai-heuristic").classList.remove("active");
         e.target.classList.add("active");
         resetGame();
     });
 
     document.getElementById("btn-new-game").addEventListener("click", () => {
+        if(isSubmitting)return;
         initBoardGrid();
         resizeCanvas();
         resetGame();
@@ -665,16 +752,26 @@ document.addEventListener("DOMContentLoaded", () => {
         return `${String.fromCharCode(65 + c)}${boardSize - r}`;
     }
 
+    const simsSelect=document.getElementById("analysis-sims");
+    const analysisButtonLabel=()=>`全图分析 · ${simsSelect.value} sims`;
+    simsSelect.addEventListener("change",()=>{if(!btnDeepAnalyze.disabled)btnDeepAnalyze.textContent=analysisButtonLabel();});
+    document.getElementById("btn-copy-record").addEventListener("click",async(e)=>{
+        const btn=e.currentTarget;
+        const record=moveHistory.map((m,i)=>`${i+1}. ${formatCoord(m[0],m[1])}`).join(" ");
+        try{await navigator.clipboard.writeText(record);btn.textContent="已复制";}catch(_){btn.textContent="复制失败";}
+        setTimeout(()=>btn.textContent="复制棋谱",1400);
+    });
     if (btnDeepAnalyze) {
         btnDeepAnalyze.addEventListener("click", async () => {
             const analyzedRevision = positionRevision;
             btnDeepAnalyze.disabled = true;
-            btnDeepAnalyze.innerText = "⏳ 正在执行 800 模拟全图分析...";
+            const simulations=Number(simsSelect.value);
+            btnDeepAnalyze.innerText = `分析中 · ${simulations} sims…`;
             try {
                 const resp = await fetch("/api/analysis", {
                     method: "POST",
                     headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ size: boardSize, moves: moveHistory, simulations: 800 }),
+                    body: JSON.stringify({ size: boardSize, moves: moveHistory, simulations }),
                 });
                 const data = await resp.json();
                 if (analyzedRevision !== positionRevision) return;
@@ -732,7 +829,7 @@ document.addEventListener("DOMContentLoaded", () => {
                 }
             } finally {
                 btnDeepAnalyze.disabled = false;
-                btnDeepAnalyze.innerText = "🔬 启动 800 模拟全图分析";
+                btnDeepAnalyze.innerText = analysisButtonLabel();
             }
         });
     }
@@ -748,11 +845,14 @@ document.addEventListener("DOMContentLoaded", () => {
 
     if (btnKillerSolve) {
         btnKillerSolve.addEventListener("click", async () => {
+            const analyzedRevision = positionRevision;
             btnKillerSolve.disabled = true;
             btnKillerSolve.innerText = "⏳ 正在进行 1400 模拟子空间深搜...";
             try {
                 const resp = await fetch("/api/killer_solve", { method: "POST" });
                 const data = await resp.json();
+                if (analyzedRevision !== positionRevision) return;
+                if (!resp.ok || data.status !== "success") throw new Error(data.detail || data.message || "战术搜索失败");
                 if (data.status === "success") {
                     killerOverlay = { candidates: data.candidates, best_move: data.best_move };
                     renderBoard();
@@ -775,9 +875,10 @@ document.addEventListener("DOMContentLoaded", () => {
                 }
             } catch (err) {
                 console.error("Killer solve failed:", err);
+                if (analyzedRevision === positionRevision) { killerResultBox.style.display="block"; killerBestInfo.textContent=err.message; killerTimingInfo.textContent=""; }
             } finally {
                 btnKillerSolve.disabled = false;
-                btnKillerSolve.innerText = "🗡️ 启动 1400 模拟子空间算杀";
+                btnKillerSolve.innerText = "战术搜索 · 1400 sims";
             }
         });
     }
@@ -816,183 +917,149 @@ document.addEventListener("DOMContentLoaded", () => {
     // =========================================================================
     // Training Dashboard Chart.js Integration (6 Dedicated Charts)
     // =========================================================================
-    let policyLossChart = null;
-    let valueOwnLossChart = null;
-    let auxLossChart = null;
-    let winrateChart = null;
-    let killerLossChart = null;
-    let killerAccChart = null;
-
-    async function loadTrainingMetrics() {
-        try {
-            const resp = await fetch("/api/metrics");
-            const metrics = await resp.json();
-            if (metrics && metrics.length > 0) {
-                const steps = metrics.map(m => m.step);
-                const policyLoss = metrics.map(m => m.policy_loss);
-                const valueLoss = metrics.map(m => m.value_loss);
-                const ownLoss = metrics.map(m => m.ownership_loss);
-                const nxtLocLoss = metrics.map(m => m.next_shape_loc_loss !== undefined ? m.next_shape_loc_loss : 0);
-                const winratesBot = metrics.map(m => (m.arena_winrate_bot !== undefined ? m.arena_winrate_bot : m.arena_winrate) * 100);
-                const winratesChamp = metrics.map(m => (m.arena_winrate_champ !== undefined ? m.arena_winrate_champ * 100 : null));
-
-                // 1. Policy Loss Chart (Dedicated Auto-Scaling Y-Axis)
-                const ctxPolicy = document.getElementById("chart-policy-loss")?.getContext("2d");
-                if (ctxPolicy) {
-                    if (policyLossChart) policyLossChart.destroy();
-                    policyLossChart = new Chart(ctxPolicy, {
-                        type: "line",
-                        data: {
-                            labels: steps,
-                            datasets: [
-                                { label: "Policy Loss (策略交叉熵)", data: policyLoss, borderColor: "#3b82f6", backgroundColor: "rgba(59, 130, 246, 0.08)", fill: true, tension: 0.2 },
-                            ]
-                        },
-                        options: {
-                            responsive: true,
-                            scales: {
-                                x: { title: { display: true, text: "Training Step" } },
-                                y: { title: { display: true, text: "Policy Loss (Nats)" } }
-                            }
-                        }
-                    });
-                }
-
-                // 2. Value & Ownership Loss Chart (Dedicated Micro-Range Auto-Scaling Y-Axis)
-                const ctxValOwn = document.getElementById("chart-value-own-loss")?.getContext("2d");
-                if (ctxValOwn) {
-                    if (valueOwnLossChart) valueOwnLossChart.destroy();
-                    valueOwnLossChart = new Chart(ctxValOwn, {
-                        type: "line",
-                        data: {
-                            labels: steps,
-                            datasets: [
-                                { label: "价值损失（WDL 交叉熵）", data: valueLoss, borderColor: "#10b981", tension: 0.2 },
-                                { label: "Ownership Loss (领地稠密 BCE)", data: ownLoss, borderColor: "#f59e0b", tension: 0.2 },
-                            ]
-                        },
-                        options: {
-                            responsive: true,
-                            scales: {
-                                x: { title: { display: true, text: "Training Step" } },
-                                y: {
-                                    title: { display: true, text: "BCE Loss (微观动态刻度)" },
-                                    // Let Chart.js zoom in dynamically on the actual variations
-                                    grace: '5%'
-                                }
-                            }
-                        }
-                    });
-                }
-
-                // 3. Tactical Focus Location Auxiliary Loss Chart
-                const ctxAux = document.getElementById("chart-aux-losses")?.getContext("2d");
-                if (ctxAux) {
-                    if (auxLossChart) auxLossChart.destroy();
-                    auxLossChart = new Chart(ctxAux, {
-                        type: "line",
-                        data: {
-                            labels: steps,
-                            datasets: [
-                                { label: "Next Shape Loc (焦点定位 BCE)", data: nxtLocLoss, borderColor: "#06b6d4", backgroundColor: "rgba(6, 182, 212, 0.08)", fill: true, tension: 0.2 },
-                            ]
-                        },
-                        options: {
-                            responsive: true,
-                            scales: {
-                                x: { title: { display: true, text: "Training Step" } },
-                                y: { title: { display: true, text: "Next Shape Loc BCE Loss" }, grace: '5%' }
-                            }
-                        }
-                    });
-                }
-
-                // 4. Arena Winrate Chart
-                const ctxWin = document.getElementById("chart-winrate")?.getContext("2d");
-                if (ctxWin) {
-                    if (winrateChart) winrateChart.destroy();
-                    winrateChart = new Chart(ctxWin, {
-                        type: "line",
-                        data: {
-                            labels: steps,
-                            datasets: [
-                                { label: "vs RAPFI 考官胜率 (%) [50%晋级]", data: winratesBot, borderColor: "#6366f1", backgroundColor: "rgba(99, 102, 241, 0.12)", fill: true, tension: 0.2 },
-                                { label: "对历史擂主得分率（成对 SPRT）", data: winratesChamp, borderColor: "#10b981", backgroundColor: "transparent", borderDash: [4, 4], fill: false, tension: 0.2 },
-                            ]
-                        },
-                        options: { responsive: true, scales: { y: { min: 0, max: 100, title: { display: true, text: "Winrate (%)" } } } }
-                    });
-                }
-            }
-
-            // 5 & 6. Killer AI Dedicated Charts
-            const kResp = await fetch("/api/killer_metrics");
-            const kMetrics = await kResp.json();
-            if (kMetrics && kMetrics.length > 0) {
-                const kSteps = kMetrics.map(m => m.step);
-                const kTotalLoss = kMetrics.map(m => m.loss_total);
-                const kOutcomeLoss = kMetrics.map(m => m.loss_outcome !== undefined ? m.loss_outcome : 0);
-                const kPolicyLoss = kMetrics.map(m => m.loss_policy !== undefined ? m.loss_policy : 0);
-                const kOutcomeAcc = kMetrics.map(m => m.outcome_acc * 100);
-                const kPolicyAcc = kMetrics.map(m => m.policy_acc * 100);
-
-                // 5. Killer Loss Dedicated Chart (0 ~ 3.0 range)
-                const ctxKLoss = document.getElementById("chart-killer-loss")?.getContext("2d");
-                if (ctxKLoss) {
-                    if (killerLossChart) killerLossChart.destroy();
-                    killerLossChart = new Chart(ctxKLoss, {
-                        type: "line",
-                        data: {
-                            labels: kSteps,
-                            datasets: [
-                                { label: "Killer Total Loss", data: kTotalLoss, borderColor: "#f43f5e", backgroundColor: "rgba(244, 63, 94, 0.08)", fill: true, tension: 0.2 },
-                                { label: "Outcome 3分类 Loss", data: kOutcomeLoss, borderColor: "#fb923c", tension: 0.2 },
-                                { label: "Policy 子空间 Loss", data: kPolicyLoss, borderColor: "#a855f7", tension: 0.2 },
-                            ]
-                        },
-                        options: {
-                            responsive: true,
-                            scales: {
-                                x: { title: { display: true, text: "Killer Step" } },
-                                y: { title: { display: true, text: "Killer Loss" }, grace: '5%' }
-                            }
-                        }
-                    });
-                }
-
-                // 6. Killer Accuracy Dedicated Chart (0 ~ 100% range)
-                const ctxKAcc = document.getElementById("chart-killer-acc")?.getContext("2d");
-                if (ctxKAcc) {
-                    if (killerAccChart) killerAccChart.destroy();
-                    killerAccChart = new Chart(ctxKAcc, {
-                        type: "line",
-                        data: {
-                            labels: kSteps,
-                            datasets: [
-                                { label: "Outcome 3分类准确率 (%)", data: kOutcomeAcc, borderColor: "#10b981", tension: 0.2 },
-                                { label: "Policy 杀法选点命中率 (%)", data: kPolicyAcc, borderColor: "#06b6d4", tension: 0.2 },
-                            ]
-                        },
-                        options: {
-                            responsive: true,
-                            scales: {
-                                x: { title: { display: true, text: "Killer Step" } },
-                                y: { min: 0, max: 100, title: { display: true, text: "准确率 (%)" } }
-                            }
-                        }
-                    });
-                }
-            }
-        } catch (err) {
-            console.error("Failed to load metrics:", err);
+    // Fixed-frame, dependency-free charts. Data refreshes never recreate DOM or alter layout.
+    const specs = [
+        ["chart-policy-loss",false,[["策略","policy_loss","#257da7"]],false],
+        ["chart-value-own-loss",false,[["WDL","value_loss","#258c72"],["领地","ownership_loss","#c78b35"]],false],
+        ["chart-aux-losses",false,[["战术焦点","next_shape_loc_loss","#269bb0"]],false],
+        ["chart-winrate",false,[["Rapfi","arena_winrate_bot","#587bc9"],["历史冠军","arena_winrate_champ","#269b77"]],true],
+        ["chart-killer-loss",true,[["总损失","loss_total","#cd5e70"],["分类","loss_outcome","#c78b35"],["策略","loss_policy","#9473cf"]],false],
+        ["chart-killer-acc",true,[["分类准确率","outcome_acc","#258c72"],["选点准确率","policy_acc","#269bb0"]],true]
+    ];
+    const charts = specs.map(([id,killer,series,percent])=>{
+        const el=document.getElementById(id), legend=document.getElementById(id+"-legend");
+        const chart={el,series,killer,percent,rows:[],hidden:new Set(),hover:null};
+        series.forEach(([name,key,color])=>{
+            const btn=document.createElement("button"), dot=document.createElement("i");
+            dot.style.setProperty("--series",color); btn.append(dot,document.createTextNode(name));
+            btn.type="button";btn.setAttribute("aria-pressed","true");
+            btn.onclick=()=>{chart.hidden.has(key)?chart.hidden.delete(key):chart.hidden.add(key);
+                btn.setAttribute("aria-pressed",String(!chart.hidden.has(key)));draw(chart);};
+            legend.append(btn);
+        });
+        el.addEventListener("pointermove",e=>{chart.hover=e.clientX-el.getBoundingClientRect().left;draw(chart);});
+        el.addEventListener("pointerleave",()=>{chart.hover=null;draw(chart);});
+        new ResizeObserver(()=>draw(chart)).observe(el.parentElement);
+        return chart;
+    });
+    function value(row,key,percent){
+        const v=row[key] ?? (key==="arena_winrate_bot"?row.arena_winrate:null);
+        return typeof v==="number"&&Number.isFinite(v)?v*(percent?100:1):null;
+    }
+    function brighten(hex){return "#"+[1,3,5].map(i=>Math.round(parseInt(hex.slice(i,i+2),16)*.72+255*.28).toString(16).padStart(2,"0")).join("");}
+    function draw(c){
+        const box=c.el.getBoundingClientRect(),w=box.width,h=box.height;
+        if(w<40||h<40)return;
+        const dpr=Math.min(2,window.devicePixelRatio||1);
+        const pw=Math.round(w*dpr),ph=Math.round(h*dpr);
+        if(c.el.width!==pw||c.el.height!==ph){c.el.width=pw;c.el.height=ph;}
+        const g=c.el.getContext("2d");g.setTransform(dpr,0,0,dpr,0,0);g.clearRect(0,0,w,h);
+        const css=getComputedStyle(document.documentElement), axis=css.getPropertyValue("--axis"),gridColor=css.getPropertyValue("--grid");
+        const l=44,r=w-14,t=15,b=h-32,rows=c.rows;
+        const active=c.series.filter(([,key])=>!c.hidden.has(key));
+        let lo=Infinity,hi=-Infinity;
+        for(const row of rows) for(const [,key] of active){const v=value(row,key,c.percent);if(v!==null){lo=Math.min(lo,v);hi=Math.max(hi,v);}}
+        if(c.percent){lo=0;hi=100;}else if(!Number.isFinite(lo)){lo=0;hi=1;}else{const pad=Math.max((hi-lo)*.08,Math.abs(hi)*.015,.001);lo=Math.max(0,lo-pad);hi+=pad;}
+        const minStep=rows.length?rows[0].step:0,maxStep=rows.length?rows.at(-1).step:1;
+        const x=step=>l+(step-minStep)/Math.max(1,maxStep-minStep)*(r-l),y=v=>b-(v-lo)/(hi-lo)*(b-t);
+        g.font=canvasFont(10,"Consolas, monospace");g.fillStyle=axis;g.strokeStyle=gridColor;g.lineWidth=1;
+        for(let i=0;i<=4;i++){const v=lo+(hi-lo)*i/4,yy=y(v);g.beginPath();g.moveTo(l,yy);g.lineTo(r,yy);g.stroke();g.textAlign="right";g.textBaseline="middle";g.fillText(c.percent?v.toFixed(0)+"%":v.toFixed(2),l-6,yy);}
+        for(let i=0;i<=4;i++){const step=minStep+(maxStep-minStep)*i/4,xx=l+(r-l)*i/4;g.textAlign=i===0?"left":i===4?"right":"center";g.textBaseline="top";g.fillText(Math.round(step).toLocaleString(),xx,b+9);}
+        if(!rows.length){g.textAlign="center";g.fillText("等待训练数据",w/2,h/2);return;}
+        g.save();g.beginPath();g.rect(l,t,r-l,b-t);g.clip();
+        for(const [,key,color] of active){
+            // Preserve the original samples; no smoothing that could invent extrema.
+            g.beginPath();let started=false;for(const row of rows){const v=value(row,key,c.percent);if(v===null){started=false;continue;}const xx=x(row.step),yy=y(v);if(started)g.lineTo(xx,yy);else{g.moveTo(xx,yy);started=true;}}
+            const ink=document.documentElement.dataset.theme==="dark"?brighten(color):color;
+            g.strokeStyle=ink;g.lineJoin="round";g.lineCap="round";g.lineWidth=4;g.globalAlpha=.18;g.shadowColor=ink;g.shadowBlur=7;g.stroke();
+            g.shadowBlur=0;g.globalAlpha=1;g.lineWidth=1.65;g.stroke();
+            const last=rows.at(-1),v=value(last,key,c.percent);if(v!==null){g.beginPath();g.arc(x(last.step),y(v),3,0,Math.PI*2);g.fillStyle=ink;g.fill();}
+        }
+        g.restore();
+        if(c.hover!==null&&c.hover>=l&&c.hover<=r){
+            const target=minStep+(maxStep-minStep)*(c.hover-l)/(r-l);
+            let left=0,right=rows.length-1;while(left<right){const mid=(left+right)>>1;if(rows[mid].step<target)left=mid+1;else right=mid;}
+            const row=left>0&&Math.abs(rows[left-1].step-target)<Math.abs(rows[left].step-target)?rows[left-1]:rows[left],xx=x(row.step);
+            g.strokeStyle=axis;g.setLineDash([3,3]);g.beginPath();g.moveTo(xx,t);g.lineTo(xx,b);g.stroke();g.setLineDash([]);
+            const labels=["Step "+row.step,...active.map(([name,key])=>{const v=value(row,key,c.percent);return name+"  "+(v===null?"—":v.toFixed(3)+(c.percent?"%":""));})];
+            g.font=canvasFont(11,"Consolas, monospace");const tw=Math.max(...labels.map(a=>g.measureText(a).width))+18,th=labels.length*17+12;
+            const tx=Math.max(2,Math.min(r-tw,xx+8)),ty=t+5;g.fillStyle=css.getPropertyValue("--card-bg");g.strokeStyle=gridColor;g.fillRect(tx,ty,tw,th);g.strokeRect(tx,ty,tw,th);g.fillStyle=css.getPropertyValue("--text-main");g.textAlign="left";g.textBaseline="top";labels.forEach((a,i)=>g.fillText(a,tx+9,ty+6+17*i));
         }
     }
+    let metricsBusy=false;
+    async function loadTrainingMetrics(){
+        if(metricsBusy)return;metricsBusy=true;
+        try{
+            const responses=await Promise.all([fetch("/api/metrics",{cache:"no-store"}),fetch("/api/killer_metrics",{cache:"no-store"})]);
+            if(responses.some(r=>!r.ok))throw new Error("HTTP error");
+            const [main,killer]=await Promise.all(responses.map(r=>r.json()));
+            const clean=rows=>Array.isArray(rows)?rows.filter(r=>Number.isFinite(r.step)).sort((a,b)=>a.step-b.step):[];
+            const m=clean(main),k=clean(killer);
+            for(const c of charts){c.rows=c.killer?k:m;draw(c);}
+            const metric=(id,v,loss=false)=>document.getElementById(id).textContent=Number.isFinite(v)?(loss?v.toFixed(4):v.toLocaleString()):"—";
+            metric("metric-main-step",m.at(-1)?.step);metric("metric-killer-step",k.at(-1)?.step);
+            metric("metric-main-loss",m.at(-1)?.policy_loss,true);metric("metric-killer-loss",k.at(-1)?.loss_total,true);
+            document.getElementById("metrics-status").textContent="实时同步 · "+new Date().toLocaleTimeString();
+        }catch(err){document.getElementById("metrics-status").textContent="连接异常 · 保留上次数据";console.error(err);}
+        finally{metricsBusy=false;}
+    }
+    const themeButton=document.getElementById("theme-toggle");
+    const fontFamily = document.getElementById("ui-font-family");
+    const fontScale = document.getElementById("ui-font-scale");
+    const fontValue = document.getElementById("ui-font-value");
+    const fontStyles = {classic:null,sans:'"Segoe UI","Microsoft YaHei UI",sans-serif',serif:'"Songti SC","SimSun",Georgia,serif',mono:'"Cascadia Mono",Consolas,monospace'};
+    let typographyScale = 1, typographyStyle = "classic";
+    function canvasFont(size, fallback, bold=false) {
+        return (bold ? "bold " : "") + (size * typographyScale) + "px " + (fontStyles[typographyStyle] || fallback);
+    }
+    function updateTypography(style, percent, save=true) {
+        typographyStyle = Object.hasOwn(fontStyles,style) ? style : "classic";
+        const parsed=Number(percent);
+        const value=Number.isFinite(parsed)?Math.max(85,Math.min(125,Math.round(parsed/5)*5)):100;
+        typographyScale=value/100;
+        document.documentElement.dataset.fontStyle=typographyStyle;
+        document.documentElement.style.setProperty("--font-scale",String(typographyScale));
+        fontFamily.value=typographyStyle; fontScale.value=String(value); fontValue.textContent=value+"%";
+        if(save)try{localStorage.setItem("axiom-font-style",typographyStyle);localStorage.setItem("axiom-font-scale",String(value));}catch(_){}
+        if(grid.length)renderBoard();
+        charts.forEach(draw);
+    }
+    fontFamily.addEventListener("change",()=>updateTypography(fontFamily.value,fontScale.value));
+    fontScale.addEventListener("input",()=>updateTypography(fontFamily.value,fontScale.value));
+    document.getElementById("ui-font-reset").addEventListener("click",()=>updateTypography("classic",100));
+    try{updateTypography(localStorage.getItem("axiom-font-style")||"classic",localStorage.getItem("axiom-font-scale")||100,false);}catch(_){updateTypography("classic",100,false);}
+    function applyTheme(dark){
+        document.documentElement.dataset.theme=dark?"dark":"light";
+        try{localStorage.setItem("axiom-theme",dark?"dark":"light");}catch(_){}
+        document.getElementById("theme-name").textContent=dark?"象牙":"墨色";
+        themeButton.setAttribute("aria-label",dark?"切换至象牙主题":"切换至墨色主题");
+        renderBoard();charts.forEach(draw);
+    }
+    let changingTheme=false;
+    themeButton.addEventListener("click",async e=>{
+        if(changingTheme)return;
+        const dark=document.documentElement.dataset.theme!=="dark";
+        if(!document.startViewTransition||matchMedia("(prefers-reduced-motion: reduce)").matches){applyTheme(dark);return;}
+        changingTheme=true;
+        const rect=themeButton.getBoundingClientRect(),x=e.detail?e.clientX:rect.left+rect.width/2,y=e.detail?e.clientY:rect.top+rect.height/2;
+        const radius=Math.hypot(Math.max(x,innerWidth-x),Math.max(y,innerHeight-y));
+        try{const transition=document.startViewTransition(()=>applyTheme(dark));await transition.ready;
+            document.documentElement.animate({clipPath:[`circle(0px at ${x}px ${y}px)`,`circle(${radius}px at ${x}px ${y}px)`]},
+                {duration:420,easing:"cubic-bezier(.2,.7,.2,1)",pseudoElement:"::view-transition-new(root)"});
+            await transition.finished;
+        }catch(_){applyTheme(dark);}finally{changingTheme=false;}
+    });
+    initBoardGrid();
+    applyTheme(document.documentElement.dataset.theme==="dark");
 
     // Start
     initBoardGrid();
     resizeCanvas();
+    renderBoard();
+    new ResizeObserver(() => renderBoard()).observe(canvas);
+    window.addEventListener("resize", renderBoard);
     fetch("/api/state").then(resp => {
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
         return resp.json();
-    }).then(handleStateUpdate).catch(err => console.error("State load failed:", err));
+    }).then(handleStateUpdate).catch(err => { console.error("State load failed:", err); statusBannerEl.textContent="连接引擎失败："+err.message; });
 });

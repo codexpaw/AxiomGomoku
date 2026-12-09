@@ -306,21 +306,31 @@ def solve_tactical_killer_puzzle():
         cur_p = int(current_board.current_player)
         solver = genius_tss_ext.GeniusPastimeSolver(board_size)
         solver.set_board(current_board.board.astype(np.int32), cur_p)
-        c_info = solver.get_parallel_candidates(cur_p)
+        c_info = solver.get_parallel_candidates(cur_p, include_sleeping_threes=True)
 
         t0 = time.perf_counter()
         outcome_p, policy_p, best_mv = killer_mcgs.search(current_board, num_simulations=1400)
         search_ms = (time.perf_counter() - t0) * 1000
 
+        def visit_prob(move: int) -> float:
+            return round(float(policy_p[move]), 4) if 0 <= move < len(policy_p) else 0.0
+
         cands_with_coords = []
         for m in c_info["moves"]:
-            prob = float(policy_p[m]) if m < len(policy_p) else 0.0
             cands_with_coords.append({
                 "move": m,
                 "row": m // board_size,
                 "col": m % board_size,
-                "prob": round(prob, 4),
+                "prob": visit_prob(m),
             })
+
+        # A legal recommendation need not itself be a tactical candidate.
+        best_move = None
+        if isinstance(best_mv, (int, np.integer)):
+            best_mv = int(best_mv)
+            row, col = divmod(best_mv, board_size)
+            if current_board.is_legal_move(row, col):
+                best_move = {"row": row, "col": col, "index": best_mv, "prob": visit_prob(best_mv)}
 
         return {
             "status": "success",
@@ -329,11 +339,7 @@ def solve_tactical_killer_puzzle():
                 "loss": float(round(outcome_p[1], 4)),
                 "none": float(round(outcome_p[2], 4)),
             },
-            "best_move": {
-                "row": best_mv // board_size,
-                "col": best_mv % board_size,
-                "index": best_mv,
-            } if best_mv >= 0 else None,
+            "best_move": best_move,
             "candidates": cands_with_coords,
             "is_immediate_win": bool(c_info["is_immediate_win"]),
             "search_time_ms": round(search_ms, 2),

@@ -40,6 +40,16 @@ from training.learning_rate import CreditRoundSchedule
 from training.openings import make_balanced_openings
 
 
+def _tactical_outcome_loss(logits, targets):
+    """A zero soft target means policy-only, not a draw or a negative."""
+    logits = logits.float()
+    if targets.ndim == 1:
+        return F.cross_entropy(logits, targets)
+    targets = targets.float()
+    labeled = (targets.sum(dim=-1) > 0)
+    return F.cross_entropy(logits, targets, reduction="sum") / labeled.sum().clamp_min(1)
+
+
 def _mcnemar_one_sided_p(wins_a: int, wins_b: int) -> float:
     n = wins_a + wins_b
     if n == 0 or wins_a <= wins_b:
@@ -250,7 +260,7 @@ class KillerTrainer:
 
                 # Outcome 3-Class CrossEntropy Loss
                 outcome_targets = batch.get("outcome_targets", outcomes).to(self.device)
-                loss_outcome = F.cross_entropy(outcome_logits.float(), outcome_targets)
+                loss_outcome = _tactical_outcome_loss(outcome_logits, outcome_targets)
 
                 # Pure GPU Vectorized Variable-Length Segmented Cross-Entropy (0 Host Syncs, 0 Python Loops)
                 pred_logits_packed = outputs["policy_logits_packed"]
@@ -297,7 +307,7 @@ class KillerTrainer:
                 policy_logits = outputs["policy_logits"]
 
                 outcome_targets = batch.get("outcome_targets", outcomes).to(self.device)
-                loss_outcome = F.cross_entropy(outcome_logits.float(), outcome_targets)
+                loss_outcome = _tactical_outcome_loss(outcome_logits, outcome_targets)
                 valid_target_mask = (targets >= 0)
                 if valid_target_mask.any():
                     valid_logits = policy_logits[valid_target_mask].float()
@@ -347,7 +357,11 @@ class KillerTrainer:
         # Metrics computation (Pure GPU O(B) outcome_acc & policy_acc)
         with torch.no_grad():
             pred_outcomes = torch.argmax(outcome_logits, dim=-1)
-            outcome_acc = (pred_outcomes == outcomes).float().mean().item()
+            valid_outcomes = ((outcome_targets.sum(dim=-1) > 0) if outcome_targets.ndim == 2
+                              else torch.ones_like(outcomes, dtype=torch.bool))
+            n_labeled = valid_outcomes.sum()
+            outcome_acc = ((pred_outcomes == outcomes) & valid_outcomes).sum() / n_labeled.clamp_min(1)
+            outcome_acc, outcome_count = torch.stack((outcome_acc, n_labeled)).cpu().tolist()
 
             if is_packed:
                 targets = batch["targets"].to(self.device, non_blocking=True)
@@ -373,6 +387,7 @@ class KillerTrainer:
             "loss_outcome": float(loss_outcome.item()),
             "loss_policy": float(loss_policy.item()),
             "outcome_acc": float(outcome_acc),
+            "outcome_count": int(outcome_count),
             "policy_acc": float(policy_acc),
             "lr": update_lr,
         }

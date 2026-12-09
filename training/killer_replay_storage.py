@@ -159,7 +159,7 @@ class KillerReplayPool(Sequence):
         self._pinned = None
 
     @classmethod
-    def restore(cls, sample_type, data, label):
+    def restore(cls, sample_type, data, label, *, allow_policy_only=False):
         capacity = data["capacity"]
         slots, pages = data["slots"], data["pages"]
         if type(capacity) is not int or not 1 <= capacity <= 10_000_000:
@@ -183,12 +183,15 @@ class KillerReplayPool(Sequence):
                     or rows.dtype != _dtype(side) or max(live[key]) >= used):
                 raise ValueError("Invalid tactical page payload")
             shown = rows[list(live[key])]
+            move = shown["target_move"]
+            unlabeled = shown["belief"].sum(axis=1) == 0
+            if unlabeled.any() and (not allow_policy_only or label != 2 or
+                    np.any(unlabeled & ~(shown["has_policy"] | (move >= 0)))):
+                raise ValueError("Invalid policy-only tactical sample")
             if ((shown["outcome"] != label).any() or (label==2 and shown["verified"].any())
                     or not np.isfinite(shown["belief"]).all() or (shown["belief"] < 0).any()
-                    or not np.all(shown["belief"].sum(axis=1)>0)
                     or not np.isfinite(shown["policy"][shown["has_policy"]]).all()):
                 raise ValueError("Invalid tactical labels or targets")
-            move = shown["target_move"]
             if ((move < -1) | (move >= side*side)).any():
                 raise ValueError("Invalid tactical move index")
             selected = np.flatnonzero(move >= 0)

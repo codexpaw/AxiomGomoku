@@ -758,32 +758,39 @@ class FastMCGSEngine {
 
     std::vector<MCGSNode> nodes;
     std::vector<MCGSEdge> edges;
-    std::unordered_map<uint64_t, int> states;
-    struct TacticalIdentity {
+    // The hash selects a bucket, not a state. All graph proof values,
+    // including losses and draws, belong to an exact board identity.
+    std::unordered_multimap<uint64_t, int> states;
+    struct StateIdentity {
         std::array<uint32_t, 50> rows{};
+        int size;
         int side;
-        bool operator==(const TacticalIdentity&) const = default;
+        bool operator==(const StateIdentity&) const = default;
     };
-    bool exact_tactical_states = false;
-    std::unordered_multimap<uint64_t,int> tactical_states;
-    std::vector<TacticalIdentity> tactical_identities;
+    std::vector<StateIdentity> identities;
     std::vector<uint8_t> root_required_replies;
     gomoku::WinningContinuation continuation;
     bool root_proof_carried = false;
     bool root_has_certificate = false;
 
-    static TacticalIdentity tactical_identity(const FastBoard& board) {
-        TacticalIdentity id{.side=board.current_player};
-        const int n=board.size, frame=board.canonical_transform();
-        for(int color=0;color<2;++color)
-            for(int r=0;r<n;++r) {
-                auto row=board.lines[color].rows[r];
-                if(frame==0) id.rows[color*25+r]=row;
-                else for(;row;row&=row-1) {
-                    const int q=to_symmetric[n][frame][r*n+std::countr_zero(row)];
-                    id.rows[color*25+q/n] |= uint32_t(1) << (q%n);
-                }
-            }
+    static uint32_t reversed_row(uint32_t row, int size) {
+        row = ((row & 0x55555555u) << 1) | ((row >> 1) & 0x55555555u);
+        row = ((row & 0x33333333u) << 2) | ((row >> 2) & 0x33333333u);
+        row = ((row & 0x0f0f0f0fu) << 4) | ((row >> 4) & 0x0f0f0f0fu);
+        return std::byteswap(row) >> (32 - size);
+    }
+
+    static StateIdentity state_identity(const FastBoard& board) {
+        const int n = board.size, frame = board.canonical_transform();
+        StateIdentity id{.size = n, .side = board.current_player};
+        for (int color = 0; color < 2; ++color) {
+            const auto& line = board.lines[color];
+            const auto& input = (frame & 4) ? line.cols : line.rows;
+            auto* out = id.rows.data() + color * 25;
+            if (frame == 0) std::copy_n(input, n, out);
+            else for (int r = 0; r < n; ++r)
+                out[frame & 2 ? n - 1 - r : r] = frame & 1 ? reversed_row(input[r], n) : input[r];
+        }
         return id;
     }
 
@@ -863,27 +870,25 @@ class FastMCGSEngine {
         return lock;
     }
 
+    int find_state(uint64_t hash, const StateIdentity& id) const {
+        const auto [first, last] = states.equal_range(hash);
+        for (auto it = first; it != last; ++it)
+            if (identities[it->second] == id) return it->second;
+        return -1;
+    }
+
     int state(const FastBoard& board) {
         const auto hash = board.canonical_hash();
-        if (exact_tactical_states) {
-            const auto id = tactical_identity(board);
-            const auto [from,to] = tactical_states.equal_range(hash);
-            for(auto it=from;it!=to;++it) {
-                if(tactical_identities[it->second] == id) {
-                    ++transpositions;
-                    return it->second;
-                }
-            }
-            const int index=int(nodes.size());
-            nodes.push_back({.hash=hash,.depth=board.occupied_count,.extra_parents={}});
-            tactical_identities.push_back(id);
-            tactical_states.emplace(hash,index);
-            return index;
+        const auto id = state_identity(board);
+        if (const int found = find_state(hash, id); found >= 0) {
+            ++transpositions;
+            return found;
         }
-        const auto [it, inserted] = states.try_emplace(hash, (int)nodes.size());
-        if (inserted) nodes.push_back({.hash = hash, .depth = board.occupied_count, .extra_parents = {}});
-        else ++transpositions;
-        return it->second;
+        const int index = int(nodes.size());
+        nodes.push_back({.hash = hash, .depth = board.occupied_count, .extra_parents = {}});
+        identities.push_back(id);
+        states.emplace(hash, index);
+        return index;
     }
 
     void add_parent(int child, int parent) {
@@ -934,7 +939,10 @@ class FastMCGSEngine {
             kept.push_back(std::move(node));
         }
         states.clear();
+        std::vector<StateIdentity> kept_identities;
+        kept_identities.reserve(queue.size());
         for (int i = 0; i < (int)kept.size(); ++i) {
+            kept_identities.push_back(identities[queue[i]]);
             states.emplace(kept[i].hash, i);
             for (int j = 0; j < kept[i].edge_count; ++j) {
                 const auto& edge = kept_edges[kept[i].first_edge + j];
@@ -948,6 +956,7 @@ class FastMCGSEngine {
             }
         }
         nodes.swap(kept);
+        identities.swap(kept_identities);
         edges.swap(kept_edges);
         root = 0;
     }
@@ -1301,9 +1310,13 @@ class FastMCGSEngine {
             else if (threats.is_immediate_loss)
                 resolve(index, Proven::Loss, threats.immediate_loss_depth, threats.immediate_loss_move);
             else {
-                // Unresolved tactical leaves have the same actions as training
-                // and the Python root; geometry is an input, not a hard cut.
-                entry.mask = legal(board);
+                // Only a rule-forced block may reduce the full tactical
+                // action set; sleeping threes and quiet moves otherwise stay.
+                const auto enemy = board.get_instant_win_points(-board.current_player);
+                if (enemy.size() == 1) {
+                    entry.mask.resize(board.size * board.size);
+                    entry.mask[enemy.front()] = 1;
+                } else entry.mask = legal(board);
                 entry.threats = std::move(threats.feature_planes);
                 entry.threats.insert(entry.threats.end(), threats.auxiliary_planes.begin(),
                                      threats.auxiliary_planes.end());
@@ -1700,10 +1713,18 @@ class FastMCGSEngine {
 public:
     int prepare_root(const FastBoard& board, int tensor_size, float blend, int reuse_root = -1) {
         const auto hash = board.canonical_hash();
-        if (feature_size != tensor_size || previous_blend != blend ||
-            (states.find(hash) == states.end() && last_root >= 0)) reset_impl();
-        int root = reuse_root >= 0 && reuse_root < (int)nodes.size() &&
-                   nodes[reuse_root].hash == hash ? reuse_root : state(board);
+        const auto identity = state_identity(board);
+        int root = -1;
+        if (feature_size == tensor_size && previous_blend == blend) {
+            if (reuse_root >= 0 && reuse_root < int(nodes.size()) &&
+                nodes[reuse_root].hash == hash && identities[reuse_root] == identity)
+                root = reuse_root;
+            else if ((root = find_state(hash, identity)) >= 0) ++transpositions;
+        }
+        if (root < 0) {
+            reset_impl();
+            root = state(board);
+        }
         if ((root != last_root && edges.size() >= 250000) || edges.size() >= 2000000) compact(root);
         if (edges.size() >= 2000000) {
             reset_impl();
@@ -2099,6 +2120,7 @@ public:
         nodes.reserve(2048);
         edges.reserve(32768);
         states.reserve(2048);
+        identities.reserve(2048);
     }
 
     FastMCGSEngine(const FastMCGSEngine&) = delete;
@@ -2114,9 +2136,7 @@ public:
 
 private:
     void reset_impl() {
-        exact_tactical_states = false;
-        tactical_states.clear();
-        tactical_identities.clear();
+        identities.clear();
         root_required_replies.clear();
         root_proof_carried = false;
         root_has_certificate = false;
@@ -2228,7 +2248,6 @@ public:
         const int cells = board.size * board.size;
         TORCH_CHECK(cand_mask.size() == cells && prior.size() == cells, "Invalid tactical search array shape");
         reset_impl();  // The supplied root mask and prior define this independent search.
-        exact_tactical_states = true;
         const int root = last_root = state(board);
         last_size = board.size;
         last_transform = board.canonical_transform();

@@ -299,18 +299,27 @@ document.addEventListener("DOMContentLoaded", () => {
         }
 
         // 4.5 Draw Killer AI Candidate Threat Overlay if active (Crimson Badges & Reticle)
-        if (killerOverlay && killerOverlay.candidates) {
-            killerOverlay.candidates.forEach(cand => {
+        if (killerOverlay) {
+            const best = killerOverlay.best_move;
+            const candidates = Array.isArray(killerOverlay.candidates) ? killerOverlay.candidates : [];
+            const samePoint = cand => best && cand?.row === best.row && cand?.col === best.col;
+            const bestCandidate = candidates.find(samePoint);
+            const badges = candidates.filter(cand => cand && !samePoint(cand));
+            if (best) {
+                badges.push({ ...best, prob: Number.isFinite(best.prob) ? best.prob : bestCandidate?.prob });
+            }
+            badges.forEach(cand => {
                 const r = cand.row;
                 const c = cand.col;
-                const cellVal = (grid && grid[r]) ? (grid[r][c] ?? 0) : 0;
-                if (cellVal === 0) {
+                if (Number.isInteger(r) && Number.isInteger(c) &&
+                    r >= 0 && r < boardSize && c >= 0 && c < boardSize && grid?.[r]?.[c] === 0) {
                     const x = padding + c * cellSize;
                     const y = padding + r * cellSize;
-                    const isBest = killerOverlay.best_move && killerOverlay.best_move.row === r && killerOverlay.best_move.col === c;
+                    const isBest = samePoint(cand);
+                    const prob = Number.isFinite(cand.prob) ? Math.min(1, Math.max(0, cand.prob)) : 0;
 
                     // If not best move and visit prob is effectively 0, skip cluttering the board with 0% badges
-                    if (!isBest && cand.prob < 0.02) {
+                    if (!isBest && prob < 0.02) {
                         return;
                     }
 
@@ -320,7 +329,7 @@ document.addEventListener("DOMContentLoaded", () => {
                         ctx.strokeStyle = "#ffffff";
                         ctx.lineWidth = 2.2;
                     } else {
-                        ctx.fillStyle = `rgba(244, 63, 94, ${Math.min(0.85, cand.prob * 1.5 + 0.2)})`; // Rose for candidate threats
+                        ctx.fillStyle = `rgba(244, 63, 94, ${Math.min(0.85, prob * 1.5 + 0.2)})`; // Rose for candidate threats
                         ctx.strokeStyle = "rgba(255, 255, 255, 0.7)";
                         ctx.lineWidth = 1.0;
                     }
@@ -335,8 +344,9 @@ document.addEventListener("DOMContentLoaded", () => {
                     ctx.font = canvasFont(isBest?11:10,"sans-serif",true);
                     ctx.textAlign = "center";
                     ctx.textBaseline = "middle";
-                    const pct = Math.round(cand.prob * 100);
-                    const txt = isBest ? (pct > 0 ? `杀 ${pct}%` : "杀点") : `${pct}%`;
+                    const pct = Math.round(prob * 100);
+                    const label = bestCandidate ? "杀" : "荐";
+                    const txt = isBest ? (pct > 0 ? `${label} ${pct}%` : label + "点") : `${pct}%`;
                     ctx.fillText(txt, x, y);
                     ctx.restore();
                 }
@@ -854,7 +864,8 @@ document.addEventListener("DOMContentLoaded", () => {
                 if (analyzedRevision !== positionRevision) return;
                 if (!resp.ok || data.status !== "success") throw new Error(data.detail || data.message || "战术搜索失败");
                 if (data.status === "success") {
-                    killerOverlay = { candidates: data.candidates, best_move: data.best_move };
+                    const candidates = Array.isArray(data.candidates) ? data.candidates : [];
+                    killerOverlay = { candidates, best_move: data.best_move };
                     renderBoard();
 
                     killerResultBox.style.display = "block";
@@ -867,9 +878,9 @@ document.addEventListener("DOMContentLoaded", () => {
                     kPNone.innerText = `无解: ${n}%`;
 
                     if (data.best_move) {
-                        killerBestInfo.innerText = `🎯 推荐杀法点: 行 ${data.best_move.row + 1}, 列 ${data.best_move.col + 1} (候选共 ${data.candidates.length} 点)`;
+                        killerBestInfo.innerText = `🎯 推荐落点: 行 ${data.best_move.row + 1}, 列 ${data.best_move.col + 1} (候选共 ${candidates.length} 点)`;
                     } else {
-                        killerBestInfo.innerText = `🎯 推荐杀法点: 无`;
+                        killerBestInfo.innerText = `🎯 推荐落点: 无`;
                     }
                     killerTimingInfo.innerText = `⚡ 搜索耗时: ${data.search_time_ms} ms (1400 模拟 | ${data.is_immediate_win ? '⚡ 瞬态绝杀' : 'DAG 图搜索'})`;
                 }

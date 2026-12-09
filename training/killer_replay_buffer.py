@@ -151,8 +151,13 @@ class KillerReplayBuffer:
                 raise ValueError("Conflicting certified outcomes for the same board")
             return False
         if not sample.verified:
-            sample.belief = 0.75 * old.belief + 0.25 * sample.belief
-            sample.outcome_label = int(sample.belief.argmax())
+            old_labeled = bool(old.belief.any())
+            new_labeled = bool(sample.belief.any())
+            if old_labeled and not new_labeled:
+                return False  # An unfinished rollout must not downgrade real labels.
+            if old_labeled and new_labeled:
+                sample.belief = 0.75 * old.belief + 0.25 * sample.belief
+                sample.outcome_label = int(sample.belief.argmax())
             if old.target_probs is not None and sample.target_probs is not None:
                 policy = (0.75 * old.target_probs.astype(np.float32) + 0.25 * sample.target_probs.astype(np.float32)) * sample.candidate_mask
                 if policy.sum() > 0:
@@ -168,7 +173,9 @@ class KillerReplayBuffer:
 
     def add_observation(self, feat, label, candidate_mask, target_move=-1, target_probs=None,
                         state_hash=None, verified=False, belief=None):
-        if label not in (0, 1, 2) or (verified and label == 2):
+        policy_only = label is None
+        if (policy_only and (verified or belief is not None)
+                or not policy_only and (label not in (0, 1, 2) or (verified and label == 2))):
             raise ValueError("Invalid tactical evidence")
         # A policy target must be supported by the candidate mask.
         candidate_mask = np.asarray(candidate_mask, dtype=bool).reshape(-1)
@@ -182,7 +189,13 @@ class KillerReplayBuffer:
         feat = _killer_feature_layout(feat)
         if candidate_mask.size != feat.shape[1] ** 2 or (policy is not None and policy.size != candidate_mask.size):
             raise ValueError("Invalid tactical feature, mask or policy shape")
-        if verified:
+        if policy_only:
+            if policy is None and target_move < 0:
+                return False
+            # Store in the neutral sampling lane; a zero belief contributes
+            # no outcome supervision, including after eviction or reload.
+            label, belief = 2, np.zeros(3, dtype=np.float32)
+        elif verified:
             belief = None
         elif belief is not None:
             belief = np.asarray(belief, dtype=np.float32)
@@ -367,14 +380,14 @@ class KillerReplayBuffer:
             }
 
     def save_to_disk(self, filepath: str):
-        """Serialize typed schema 6; snapshots borrow pages until disk I/O finishes."""
+        """Serialize typed schema 7; snapshots borrow pages until disk I/O finishes."""
         path = Path(filepath)
         path.parent.mkdir(parents=True, exist_ok=True)
         with self._io_lock:
             pinned = []
             try:
                 with self.lock:
-                    data = {"schema_version": 6}
+                    data = {"schema_version": 7}
                     for name in ("win", "loss", "none"):
                         pool = getattr(self, f"{name}_buffer")
                         data[f"{name}_buffer"] = pool.snapshot()
@@ -398,7 +411,8 @@ class KillerReplayBuffer:
         names = ("win", "loss", "none")
         source_hashes = set()
         for label, name in enumerate(names):
-            pool = KillerReplayPool.restore(KillerSample, data[f"{name}_buffer"], label)
+            pool = KillerReplayPool.restore(KillerSample, data[f"{name}_buffer"], label,
+                                            allow_policy_only=data["schema_version"] >= 7)
             pos = data.get(f"{name}_pos", 0)
             if type(pos) is not int or not (0 <= pos < max(1, len(pool))):
                 raise ValueError("Invalid tactical ring cursor")
@@ -442,7 +456,7 @@ class KillerReplayBuffer:
                 try:
                     data = read_replay(path, legacy_sample=KillerSample)
                     version = data.get("schema_version", 1)
-                    if version in (5, 6):
+                    if version in (5, 6, 7):
                         return self._install_loaded(self._load_typed(data))
                     if version not in (1,2,3,4):
                         raise ValueError("Unknown killer replay schema")

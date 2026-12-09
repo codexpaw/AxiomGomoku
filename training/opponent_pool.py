@@ -28,6 +28,17 @@ from training.arena_stats import paired_randomization, paired_sprt
 from training.openings import opening_threat_counts
 
 
+def tactical_seed_kind(planes) -> str:
+    """Classify real geometry, not the always-available proposal fallback (plane 10)."""
+    if planes[:6].any():
+        return "forcing"
+    if planes[6:8].any():
+        return "sleeping_three"
+    if planes[8:10].any():
+        return "construct_two"
+    return "quiet"
+
+
 class OpponentPool:
     """
     Manages multi-source data generation to prevent policy collapse and forgetting.
@@ -325,22 +336,14 @@ class OpponentPool:
                 game_search_values.append(float(root_value))
 
 
-                # Tactical Seed Feed to Killer AI Seed Queue (Default 2~3 seeds, up to 5 for diverse threats)
-                # Record all genuine verified tactical positions (where TSS game tree has active threat branches)
                 if self.tactical_seed_queue is not None:
                     t_tss_s = time.perf_counter()
                     solver = self.get_thread_tss_solver(board_size)
                     solver.set_board(board.board.astype(np.int32), int(current_player))
                     c_info = solver.get_parallel_candidates(int(current_player), True)
-                    if bool(c_info["planes"][:6].any()) and c_info["moves"]:
-                        c_hash = board.get_canonical_hash()
-                        t_sig = tuple(sorted(c_info["moves"]))
-                        candidate_tactical_seeds.append({
-                            "board": board.board.copy(),
-                            "player": int(current_player),
-                            "hash": c_hash,
-                            "sig": t_sig,
-                        })
+                    candidate_tactical_seeds.append((
+                        tactical_seed_kind(c_info["planes"]), raw_board_grids[-1], int(current_player),
+                    ))
                     t_total_tss += time.perf_counter() - t_tss_s
 
                 board.step(*chosen_move)
@@ -380,36 +383,8 @@ class OpponentPool:
             f_own[:, 3] = (final_ownership * p_sign).flatten().astype(np.float32)
             game_future_ownerships.append(f_own)
 
-        # Multi-stage Sampling & Novelty-Based Incremental Admission (Hard Cap: 5 seeds/game)
-        if self.tactical_seed_queue is not None and candidate_tactical_seeds:
-            selected_seeds = []
-            random.shuffle(candidate_tactical_seeds)
-
-            # 1. Baseline random sampling (up to 2 seeds)
-            base_quota = min(2, len(candidate_tactical_seeds))
-            for i in range(base_quota):
-                selected_seeds.append(candidate_tactical_seeds[i])
-
-            # 2. Novelty evaluation for remaining candidates: incremental admission for high-novelty states (up to 5)
-            with self.novelty_lock:
-                for cand in candidate_tactical_seeds[base_quota:]:
-                    if len(selected_seeds) >= 5:
-                        break
-                    cand_key = (cand["hash"], cand["sig"])
-                    # High novelty: state / threat signature not in recent historical memory
-                    if cand_key not in self.seed_novelty_history:
-                        selected_seeds.append(cand)
-                        self.seed_novelty_history[cand_key] = True
-                        # Strictly time-ordered FIFO sliding window (evicts oldest seen items first)
-                        if len(self.seed_novelty_history) > 20000:
-                            self.seed_novelty_history.popitem(last=False)
-
-            # 3. Push all admitted verified seeds into Killer AI queue for specialized self-play
-            for item in selected_seeds:
-                try:
-                    self.tactical_seed_queue.put_nowait((item["board"], item["player"]))
-                except Full:
-                    break
+        if board.is_game_over and candidate_tactical_seeds and not (stop_event is not None and stop_event.is_set()):
+            self._admit_tactical_seeds(candidate_tactical_seeds)
 
         t_game_dur = time.perf_counter() - t_game_start
         print(f"⏱️ [Game Probe] {source_mode:12s} ({board_size:2d}x{board_size:2d}) | Total: {t_game_dur:5.2f}s | Moves: {n_moves:2d} | MCTS: {t_total_mcts:5.2f}s (LockWait: {t_total_lock_wait*1000:4.0f}ms, GPU: {t_total_gpu_fwd*1000:4.0f}ms, CPUSync: {t_total_cpu_sync*1000:4.0f}ms) | TSS: {t_total_tss*1000:4.1f}ms", flush=True)
@@ -427,6 +402,54 @@ class OpponentPool:
             "winner": winner,
             "source": source_mode,
         }
+
+    def _admit_tactical_seeds(self, candidates):
+        queue = self.tactical_seed_queue
+        if queue is None:
+            return
+        buckets = {kind: [] for kind in ("forcing", "sleeping_three", "construct_two", "quiet")}
+        for candidate in candidates:
+            buckets[candidate[0]].append(candidate)
+        for bucket in buckets.values():
+            random.shuffle(bucket)
+        # Reserve one slot for each hidden class and at most one truly quiet slot.
+        # When a stratum is unavailable, use additional tactical (not quiet) rows.
+        with self.novelty_lock:
+            admitted = 0
+            remainder = []
+
+            def offer(grid, player):
+                snapshot = GomokuBoard(grid.shape[0])
+                snapshot.board = grid
+                snapshot.current_player = player
+                key = snapshot.get_canonical_hash()
+                if key in self.seed_novelty_history:
+                    return False
+                queue.put_nowait((grid, player))
+                self.seed_novelty_history[key] = True
+                if len(self.seed_novelty_history) > 20000:
+                    self.seed_novelty_history.popitem(last=False)
+                return True
+
+            try:
+                for kind, quota in (("forcing", 2), ("sleeping_three", 1), ("construct_two", 1), ("quiet", 1)):
+                    accepted = 0
+                    for candidate in buckets[kind]:
+                        _, grid, player = candidate
+                        if accepted == quota:
+                            if kind != "quiet":
+                                remainder.append(candidate)
+                            continue
+                        if offer(grid, player):
+                            accepted += 1
+                            admitted += 1
+                random.shuffle(remainder)
+                for _, grid, player in remainder:
+                    if admitted == 5:
+                        break
+                    admitted += offer(grid, player)
+            except Full:
+                pass
 
     def _sample_gaussian_2d(self, N: int) -> Tuple[int, int]:
         """

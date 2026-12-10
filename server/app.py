@@ -15,6 +15,7 @@ import numpy as np
 import torch
 
 from engine.gomoku_board import GomokuBoard
+from engine.gomoku_cpp import FastBoard
 from engine.heuristic_bot import HeuristicBot
 from model.feature_encoder import GomokuFeatureEncoder
 from model.gomoku_transformer import KataGoGomokuNet
@@ -323,9 +324,15 @@ def solve_tactical_killer_puzzle():
                 status_code=400,
                 detail=f"Killer tactical solver only supports Freestyle rules (current: {current_board.rule}).",
             )
-        reload_killer_weights()
         board_size = current_board.size
         cur_p = int(current_board.current_player)
+        native_board = FastBoard(board_size)
+        native_board.set_board(current_board.board, cur_p)
+        if native_board.is_game_over:
+            return {"status": "terminal", "winner": int(native_board.winner),
+                    "best_move": None, "candidates": [], "legal_policy": [],
+                    "search_time_ms": 0.0, "simulations": 0}
+        reload_killer_weights()
         solver = genius_tss_ext.GeniusPastimeSolver(board_size)
         solver.set_board(current_board.board.astype(np.int32), cur_p)
         c_info = solver.get_parallel_candidates(cur_p, include_sleeping_threes=True)

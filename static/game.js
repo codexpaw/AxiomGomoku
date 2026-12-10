@@ -678,6 +678,7 @@ document.addEventListener("DOMContentLoaded", () => {
         lastMove = data.last_move;
         moveHistory = Array.isArray(data.move_history) ? data.move_history : [];
         isGameOver = Boolean(data.is_game_over);
+        refreshKillerButton();
         document.getElementById("board-size-label").textContent = boardSize+" × "+boardSize;
         document.getElementById("move-count-label").textContent = moveHistory.length+" 手";
         const history = document.getElementById("move-history-list");
@@ -928,15 +929,35 @@ document.addEventListener("DOMContentLoaded", () => {
     const killerBestInfo = document.getElementById("killer-best-info");
     const killerTimingInfo = document.getElementById("killer-timing-info");
 
+    let killerSearchPending = false;
+    function refreshKillerButton() {
+        if (!btnKillerSolve) return;
+        btnKillerSolve.disabled = isGameOver || killerSearchPending;
+        btnKillerSolve.innerText = isGameOver ? "对局已结束" :
+            (killerSearchPending ? "⏳ 正在进行 1400 模拟子空间深搜..." : "战术搜索 · 1400 sims");
+    }
+
     if (btnKillerSolve) {
         btnKillerSolve.addEventListener("click", async () => {
+            if (isGameOver || killerSearchPending) return;
             const analyzedRevision = positionRevision;
-            btnKillerSolve.disabled = true;
-            btnKillerSolve.innerText = "⏳ 正在进行 1400 模拟子空间深搜...";
+            killerSearchPending = true;
+            refreshKillerButton();
             try {
                 const resp = await fetch("/api/killer_solve", { method: "POST" });
                 const data = await resp.json();
                 if (analyzedRevision !== positionRevision) return;
+                if (resp.ok && data.status === "terminal") {
+                    isGameOver = true;
+                    killerOverlay = null;
+                    kPWin.innerText = kPLoss.innerText = kPNone.innerText = "";
+                    killerBestInfo.innerText = data.winner === 0 ? "对局已结束：和棋" :
+                        (data.winner === 1 ? "对局已结束：黑胜" : "对局已结束：白胜");
+                    killerTimingInfo.innerText = "";
+                    killerResultBox.style.display = "block";
+                    renderBoard();
+                    return;
+                }
                 if (!resp.ok || data.status !== "success") throw new Error(data.detail || data.message || "战术搜索失败");
                 if (data.status === "success") {
                     const candidates = Array.isArray(data.candidates) ? data.candidates : [];
@@ -963,8 +984,8 @@ document.addEventListener("DOMContentLoaded", () => {
                 console.error("Killer solve failed:", err);
                 if (analyzedRevision === positionRevision) { killerResultBox.style.display="block"; killerBestInfo.textContent=err.message; killerTimingInfo.textContent=""; }
             } finally {
-                btnKillerSolve.disabled = false;
-                btnKillerSolve.innerText = "战术搜索 · 1400 sims";
+                killerSearchPending = false;
+                refreshKillerButton();
             }
         });
     }

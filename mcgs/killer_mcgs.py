@@ -145,14 +145,23 @@ class KillerMCGS:
         self.last_proof = None
         self.carried_proof = False
         N = board.size
-        solver = self.get_tss_solver(N)
-
-        # 1. 根节点调用现有算杀器限定时间（100ms）
         player = int(board.current_player)
-        tss_res = self.winning_continuation.resume(board.board, player)
-        self.carried_proof = tss_res.status == genius_tss_ext.TSSStatus.TSS_WIN
         fast_board = FastBoard(N)
         fast_board.set_board(board.board, player)
+        # Imported boards may not have Python's terminal flag set. Determine
+        # the outcome from the native board, before proof reuse or inference.
+        if fast_board.is_game_over:
+            winner = fast_board.winner
+            self.last_proof = 2 if winner == 0 else (0 if winner == player else 1)
+            outcome = np.zeros(3, dtype=np.float32)
+            outcome[self.last_proof] = 1.0
+            self.winning_continuation.clear()
+            return (outcome, np.zeros(N * N, dtype=np.float32), -1), False
+
+        # 1. 根节点调用现有算杀器限定时间（100ms）
+        solver = self.get_tss_solver(N)
+        tss_res = self.winning_continuation.resume(board.board, player)
+        self.carried_proof = tss_res.status == genius_tss_ext.TSSStatus.TSS_WIN
         graph_move = -1 if self.carried_proof else self.cpp_engine.follow_win(fast_board)
         if graph_move >= 0:
             self.carried_proof = True

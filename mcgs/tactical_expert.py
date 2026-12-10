@@ -15,6 +15,7 @@ from engine.gomoku_board import GomokuBoard
 from model.feature_encoder import main_tail_offset
 from model.killer_feature_encoder import KillerFeatureEncoder
 from model.killer_net import GomokuKillerNet
+from runtime_config import precision
 from training.persistence import load_checkpoint_data, save_torch
 
 LOG = logging.getLogger(__name__)
@@ -131,6 +132,7 @@ class TacticalExpert:
     def __init__(self, snapshot, checkpoint_dir, device, enable_tensorrt=True):
         self.revision = snapshot["revision"]
         self.device = torch.device(device)
+        self.autocast_dtype = precision(self.device)
         self.lock = threading.Lock()
         self.local = threading.local()
         self.cache = OrderedDict()
@@ -185,7 +187,8 @@ class TacticalExpert:
                 self.trt = None
                 LOG.warning("TensorRT inference failed for board %s, same-snapshot fallback: %s", size, exc)
         batch = x.to(self.device)
-        with torch.autocast("cuda", dtype=torch.float16, enabled=self.device.type == "cuda"):
+        with torch.autocast("cuda", dtype=self.autocast_dtype if self.device.type == "cuda" else torch.float32,
+                            enabled=self.device.type == "cuda"):
             out = self.model(batch, batch[:, 7] > 0.5, search_only=True)
         merged = torch.cat((out["policy_probs"].float(), out["outcome_probs"].float()), -1).cpu().numpy()
         return merged[:, :-3], merged[:, -3:]

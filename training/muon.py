@@ -142,7 +142,7 @@ class MuonWithAdamW(torch.optim.Optimizer):
             if isinstance(module, GomokuConvStem)
             for p in (module.line_kernel, module.cross_kernel)
         }
-        current, legacy = ([[], [], []] for _ in range(2))
+        current, prior, legacy = ([[], [], []] for _ in range(3))
         self._parameters_by_name = {}
         for name, p in model.named_parameters():
             if not p.requires_grad:
@@ -161,10 +161,14 @@ class MuonWithAdamW(torch.optim.Optimizer):
                 "readout_head", "future_occupancy_head", "future_color_head", "next_shape_residual_head", "terminal_residual_head",
             ))
             previous = 2 if is_noreg else (1 if is_head else 0)
-            routed = 1 if id(p) in depthwise_ids else previous
+            prior_route = 1 if id(p) in depthwise_ids else previous
+            # Match an output module, not attention q_head_gain/log_scale.
+            routed = 1 if not is_noreg and "q_head" in name.split(".") else prior_route
             legacy[previous].append(name)
+            prior[prior_route].append(name)
             current[routed].append(name)
         self._legacy_partitions = self._partitions(legacy)
+        self._prior_partitions = self._partitions(prior)
         self._current_partitions = self._partitions(current)
         muon_params, adamw_decay_params, adamw_noreg_params = (
             [self._parameters_by_name[k] for k in group] for group in current
@@ -299,16 +303,19 @@ class MuonWithAdamW(torch.optim.Optimizer):
 
     def _compatible_layout(self, checkpoint):
         metadata = checkpoint.get("gomoku_param_names")
+        known = (self._current_partitions, self._prior_partitions, self._legacy_partitions)
         if metadata is not None:
-            if metadata != self._current_partitions:
+            # Only support known registration-order layouts; reject reordered or
+            # partially corrupted names instead of guessing from tensor shapes.
+            if metadata not in known:
                 raise ValueError("Incompatible named optimizer layout")
-            return self._read_partitioned_state(checkpoint, self._current_partitions), False
-        try:
-            return self._read_partitioned_state(checkpoint, self._current_partitions), False
-        except (TypeError, KeyError, ValueError, AttributeError):
-            if self._legacy_partitions == self._current_partitions:
-                raise
-            return self._read_partitioned_state(checkpoint, self._legacy_partitions), True
+            return self._read_partitioned_state(checkpoint, metadata), metadata != self._current_partitions
+        for layout in known:
+            try:
+                return self._read_partitioned_state(checkpoint, layout), layout != self._current_partitions
+            except (TypeError, KeyError, ValueError, AttributeError) as exc:
+                error = exc
+        raise error
 
     def can_load_state_dict(self, state_dict: Dict[str, Any]) -> bool:
         try:
@@ -321,7 +328,7 @@ class MuonWithAdamW(torch.optim.Optimizer):
         by_name, migrate = self._compatible_layout(state_dict)
         if migrate:
             # Muon momentum is not Adam first/second moments. Start only the
-            # rerouted filters fresh; keep all unchanged state and group options.
+            # rerouted parameters fresh; keep all unchanged state and group options.
             migrated = {}
             for kind, optimizer in (("muon", self.muon_opt), ("adamw", self.adamw_opt)):
                 if optimizer is None:

@@ -80,10 +80,14 @@ def test_depthwise_routing_and_legacy_moments_for_current_gomoku_models(which):
     assert new.can_load_state_dict(saved)
     new.load_state_dict(saved)
     observed=observe(new,model)
+    reset={"token_stem.line_kernel","token_stem.cross_kernel"}
+    if which=="main":
+        reset.update(("q_head.0.weight","q_head.2.weight"))
     for name,(kind,slot) in observed.items():
         before_kind,before_slot=before[name]
-        if name in ("token_stem.line_kernel","token_stem.cross_kernel"):
-            assert before_kind=="muon" and kind=="adamw" and not slot
+        if name in reset:
+            assert before_kind=="muon" and "momentum_buffer" in before_slot
+            assert kind=="adamw" and not slot
             continue
         assert kind==before_kind and len(before_slot)==len(slot)
         for k,v in slot.items():
@@ -92,7 +96,9 @@ def test_depthwise_routing_and_legacy_moments_for_current_gomoku_models(which):
     for p in model.parameters():
         p.grad=torch.ones_like(p)
     new.step()
-    for p in stem.line_kernel,stem.cross_kernel:
+    params=dict(model.named_parameters())
+    for name in reset:
+        p=params[name]
         assert new.adamw_opt.state[p]["step"].item()==1.
         assert p not in new.muon_opt.state
     new_state=new.state_dict()

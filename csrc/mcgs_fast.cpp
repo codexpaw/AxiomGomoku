@@ -760,6 +760,9 @@ class FastMCGSEngine {
 
     std::vector<MCGSNode> nodes;
     std::vector<MCGSEdge> edges;
+    // Store exact, normalized priors only for teacher-mixed nodes. The hot
+    // search edge remains 16 bytes; vectors follow each node's local edge order.
+    std::unordered_map<int, std::vector<float>> expert_base_priors;
     // The hash selects a bucket, not a state. All graph proof values,
     // including losses and draws, belong to an exact board identity.
     std::unordered_multimap<uint64_t, int> states;
@@ -956,6 +959,13 @@ class FastMCGSEngine {
                         child.extra_parents.push_back(i);
                 }
             }
+        }
+        if (!expert_base_priors.empty()) {
+            decltype(expert_base_priors) kept_priors;
+            for (auto& [old, priors] : expert_base_priors) {
+                if (remap[old] >= 0) kept_priors.emplace(remap[old], std::move(priors));
+            }
+            expert_base_priors.swap(kept_priors);
         }
         nodes.swap(kept);
         identities.swap(kept_identities);
@@ -1541,13 +1551,18 @@ class FastMCGSEngine {
             const float beta = slot >= 0 && std::isfinite(hint[1])
                 ? std::clamp(hint[1], 0.0f, at_root ? 0.25f : 0.10f) : 0.0f;
             if (beta > 0 || node.expert_beta > 0) {
+                auto [saved, first_mix] = expert_base_priors.try_emplace(leaf.index);
+                auto& base = saved->second;
+                if (first_mix) {
+                    base.reserve(node.edge_count);
+                    for (int j = 0; j < node.edge_count; ++j)
+                        base.push_back(edges[node.first_edge + j].prior);
+                }
                 for (int j = 0; j < node.edge_count; ++j) {
                     auto& e = edges[node.first_edge + j];
-                    const float base = std::max(0.0f,
-                        (e.prior - (e.move == node.expert_move ? node.expert_beta : 0.0f)) /
-                        (1.0f - node.expert_beta));
-                    e.prior = (1.0f - beta) * base + (j == slot ? beta : 0.0f);
+                    e.prior = (1.0f - beta) * base[j] + (j == slot ? beta : 0.0f);
                 }
+                if (beta == 0.0f) expert_base_priors.erase(saved);
                 node.expert_beta = beta;
                 node.expert_move = beta > 0 ? move : -1;
                 node.frontier_first = node.frontier_second = -2;
@@ -2060,7 +2075,16 @@ public:
                     if (chosen_move >= 0) improved_probs[chosen_move] = 1.0f;
                     root_val = nodes[root].q;
                 } else {
-                // 3. Completed Q-values (v_mix) -> monotone improved policy target pi'
+                // 3. Complete unvisited Q and score labels with the same
+                // teacher-free prior. The teacher still controls exploration.
+                const auto saved = expert_base_priors.find(root);
+                const auto base_prior = [&](int i) {
+                    return saved == expert_base_priors.end()
+                        ? edges[root_first_edge + i].prior : saved->second[i];
+                };
+                const auto live = std::find_if_not(active.begin(), active.end(), refuted);
+                const bool needs_fallback = live == active.end();
+                float search_p_sum = 0.0f, search_pq_sum = 0.0f;
                 float visited_p_sum = 0.0f;
                 float visited_pq_sum = 0.0f;
                 int total_n = 0;
@@ -2070,8 +2094,14 @@ public:
                     total_n += e.visits;
                     max_n = std::max(max_n, e.visits);
                     if (e.visits > 0 && e.target >= 0) {
-                        visited_p_sum += e.prior;
-                        visited_pq_sum += e.prior * (-discount_gamma * nodes[e.target].q);
+                        const float q = -discount_gamma * nodes[e.target].q;
+                        const float p = base_prior(i);
+                        visited_p_sum += p;
+                        visited_pq_sum += p * q;
+                        if (needs_fallback) {
+                            search_p_sum += e.prior;
+                            search_pq_sum += e.prior * q;
+                        }
                     }
                 }
                 const float v_mix = (root_evaluation + (visited_p_sum > 1e-6f
@@ -2081,19 +2111,28 @@ public:
                 std::vector<float> improved_logits(root_edge_count, -std::numeric_limits<float>::infinity());
                 float max_l = -std::numeric_limits<float>::infinity();
                 int fallback = -1;
+                float fallback_score = -std::numeric_limits<float>::infinity();
+                const float fallback_v = (root_evaluation + (search_p_sum > 1e-6f
+                    ? float(total_n) * search_pq_sum / search_p_sum : 0.0f)) / float(1 + total_n);
                 for (int i = 0; i < root_edge_count; ++i) {
                     if (refuted(i)) continue;
                     const auto& e = edges[root_first_edge + i];
                     const float q = (e.visits > 0 && e.target >= 0)
                         ? -discount_gamma * nodes[e.target].q : v_mix;
-                    // A teacher suggestion without a completed visit is not itself a training label.
-                    const float label_prior = e.visits > 0 ? e.prior :
-                        (e.prior - (e.move == nodes[root].expert_move ? nodes[root].expert_beta : 0.0f)) /
-                        (1.0f - nodes[root].expert_beta);
-                    improved_logits[i] = std::log(std::max(1e-7f, label_prior)) + sigma_scale * (0.5f * (q + 1.0f));
+                    improved_logits[i] = std::log(std::max(1e-7f, base_prior(i)))
+                        + sigma_scale * (0.5f * (q + 1.0f));
                     max_l = std::max(max_l, improved_logits[i]);
-                    if (fallback < 0 || improved_logits[i] + gumbels[i] >
-                        improved_logits[fallback] + gumbels[fallback]) fallback = i;
+                    if (needs_fallback) {
+                        // Keep the emergency move choice independent of label scoring.
+                        const float p = e.visits > 0 ? e.prior : base_prior(i);
+                        const float value = (e.visits > 0 && e.target >= 0) ? q : fallback_v;
+                        const float score = std::log(std::max(1e-7f, p))
+                            + sigma_scale * (0.5f * (value + 1.0f)) + gumbels[i];
+                        if (fallback < 0 || score > fallback_score) {
+                            fallback = i;
+                            fallback_score = score;
+                        }
+                    }
                 }
                 float sum_exp = 0.0f;
                 for (int i = 0; i < root_edge_count; ++i) {
@@ -2105,8 +2144,7 @@ public:
                 if (sum_exp > 0.0f) {
                     for (auto& p : improved_probs) p /= sum_exp;
                 }
-                const auto live = std::find_if_not(active.begin(), active.end(), refuted);
-                const int chosen = live == active.end() ? fallback : *live;
+                const int chosen = needs_fallback ? fallback : *live;
                 if (chosen >= 0)
                     chosen_move = from_symmetric[n][last_transform][edges[root_first_edge + chosen].move];
                 root_val = nodes[root].q;
@@ -2203,6 +2241,7 @@ private:
         nodes.clear();
         edges.clear();
         states.clear();
+        expert_base_priors.clear();
         last_root = -1;
         feature_size = 0;
         transpositions = skipped_playouts = evaluations = 0;

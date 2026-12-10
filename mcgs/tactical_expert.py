@@ -110,7 +110,7 @@ def hints_from_predictions(policy, outcome, masks, *, root, mix=DEFAULT_MIX):
         beta = cap * confidence * policy_gate * margin_gate
         if beta > 0:
             hints[i, 0] = pick
-            hints[i, 1] = beta
+            hints[i, 1] = float(beta)
     return hints
 
 
@@ -128,41 +128,35 @@ def probe_boards(size):
 
 
 class TacticalExpert:
-    def __init__(self, snapshot, checkpoint_dir, device, board_sizes=(9, 15, 19)):
+    def __init__(self, snapshot, checkpoint_dir, device, enable_tensorrt=True):
         self.revision = snapshot["revision"]
         self.device = torch.device(device)
         self.lock = threading.Lock()
         self.local = threading.local()
         self.cache = OrderedDict()
         self.trt = None
-        self.failures = set()
         state = snapshot["model_state"]
         gain = state["layers.0.attn.q_head_gain"]
         layers = {i.split(".")[1] for i in state if i.startswith("layers.")}
         cpu_model = GomokuKillerNet(hidden_size=gain.numel(), num_heads=gain.shape[0],
                                    num_layers=len(layers)).eval().requires_grad_(False)
         cpu_model.load_checkpoint_state_dict(state)
-        if self.device.type == "cuda":
-            from mcgs.tensorrt_expert import TensorRTTeacher
+        if self.device.type == "cuda" and enable_tensorrt:
+            from mcgs.tensorrt_expert import BOARD_SIZES, TensorRTTeacher
             try:
                 with torch.cuda.device(self.device):
                     self.trt = TensorRTTeacher(cpu_model, self.revision, self.device,
                                                Path(checkpoint_dir) / "tactical_teacher" / "engines")
-                    for size in board_sizes:
-                        try:
-                            self.trt.prepare(size, probe_boards(size))
-                        except Exception as exc:
-                            self.failures.add(size)
-                            LOG.warning("TensorRT %sx%s unavailable; using same frozen teacher in PyTorch: %s",
-                                        size, size, exc)
-            except (ImportError, OSError, RuntimeError) as exc:
+                    self.trt.prepare({size: probe_boards(size) for size in BOARD_SIZES})
+            except Exception as exc:
+                self.trt = None
                 LOG.warning("TensorRT unavailable; using same frozen teacher in PyTorch: %s", exc)
         # Preserve one real fallback on the training device; free the CPU copy
         # held for build/verification, and never use the live Killer trainer.
         self.model = cpu_model.to(self.device)
         if self.trt is not None:
             self.trt.net = None
-        active = sorted(self.trt.engines) if self.trt is not None else []
+        active = "9–19" if self.trt is not None else "none"
         print(f"[Killer teacher] round base={snapshot['round_base']}, "
               f"{snapshot['source']} @ {snapshot['step_count']}, rev={self.revision[:12]}, "
               f"TensorRT boards={active}; PyTorch for other boards", flush=True)
@@ -183,12 +177,12 @@ class TacticalExpert:
     @torch.inference_mode()
     def _infer(self, x):
         size = x.shape[-1]
-        if self.trt is not None and size in self.trt.engines:
+        if self.trt is not None and self.trt.supports(size):
             try:
                 return tuple(v.numpy() for v in self.trt.infer(x))
             except (RuntimeError, OSError) as exc:
                 # Never repoint to an old engine/checkpoint on a backend error.
-                self.trt.engines.pop(size, None)
+                self.trt = None
                 LOG.warning("TensorRT inference failed for board %s, same-snapshot fallback: %s", size, exc)
         batch = x.to(self.device)
         with torch.autocast("cuda", dtype=torch.float16, enabled=self.device.type == "cuda"):

@@ -494,7 +494,7 @@ class GomokuTrainer:
             final_target_step = resumed_step + total_steps
             self.curriculum.start_retraining()
             print(f"🌟 Starting New Training Round on Completed Model (+{total_steps} steps | Base: {resumed_step} steps)")
-            print("🔄 Retraining Mature Phase: Self-play dynamically alternating between 15x15 and 19x19 boards!")
+            print("🔄 Retraining Mature Phase: Self-play mixes all boards from 9x9 to 19x19 (30% each for 15x15 and 19x19).")
             print(f"📈 NN-Prior: 50% -> 100% (S-curve Anneal over new {total_steps} steps)\n")
 
         # Main round identity derives from global step minus progress, not the

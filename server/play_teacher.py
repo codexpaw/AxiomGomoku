@@ -7,16 +7,16 @@ import re
 import torch
 
 from mcgs.tactical_expert import ConfiguredTeacher, TacticalExpert, read_trained_teacher
+from mcgs.tensorrt_expert import BOARD_SIZES as TRT_SIZES, MAX_SIDE, MIN_SIDE
 from runtime_config import ROOT
 from training.persistence import load_checkpoint_data
 
 LOG = logging.getLogger(__name__)
-TRT_SIZES = (9, 15, 19)
 ROUND_FILE = re.compile(r"round-[0-9]{12}\.pt")
 
 
 class WebTacticalTeacher:
-    """One web-only expert, scoped to the selected board and frozen weights."""
+    """One web-only expert, scoped to frozen weights and the active size group."""
 
     def __init__(self, checkpoint_dir, device):
         self.checkpoints = Path(checkpoint_dir)
@@ -37,9 +37,13 @@ class WebTacticalTeacher:
                 yield p
 
     @staticmethod
-    def _key(path, size):
+    def _size_group(size):
+        return "dynamic" if size in TRT_SIZES else "eager"
+
+    @classmethod
+    def _key(cls, path, size):
         st = path.stat()
-        return path, size, st.st_ino, st.st_size, st.st_mtime_ns
+        return path, cls._size_group(size), st.st_ino, st.st_size, st.st_mtime_ns
 
     def status(self, size):
         from engine import mcgs_fast_ext
@@ -60,14 +64,15 @@ class WebTacticalTeacher:
         backend = None
         if current is not None:
             backend = "pytorch"
-            if current.trt is not None and size in current.trt.engines:
+            if current.trt is not None and current.trt.supports(size):
                 backend = "tensorrt_rtx" if current.trt.rtx else "tensorrt"
         return {"native_supported": getattr(mcgs_fast_ext, "TACTICAL_EXPERT_ABI", 0) == 1,
                 "checkpoint_present": path is not None, "runtime_present": runtime_present,
-                "cached_plan_present": cache.is_dir() and any(cache.glob(f"*-{size}.plan")),
+                "cached_plan_present": size in TRT_SIZES and cache.is_dir() and
+                any(cache.glob(f"*-dynamic-{MIN_SIDE}-{MAX_SIDE}.plan")),
                 "cuda": self.device.type == "cuda", "tensorrt_size": size in TRT_SIZES,
                 "backend": backend, "source": self.source if current is not None else None,
-                "error": self.failed is not None and self.failed[0] == path and self.failed[1] == size and current is None}
+                "error": self.failed is not None and self.failed[0] == path and self.failed[1] == self._size_group(size) and current is None}
 
     def configure(self, size, mix):
         from engine import mcgs_fast_ext
@@ -94,7 +99,7 @@ class WebTacticalTeacher:
                     unavailable = unavailable or key
                     continue
                 expert = TacticalExpert(snapshot, self.checkpoints, self.device,
-                                        board_sizes=(size,) if size in TRT_SIZES else ())
+                                        enable_tensorrt=size in TRT_SIZES)
                 self.prepared, self.expert = key, expert
                 self.source = {"checkpoint": snapshot["source"], "step": snapshot["step_count"],
                                "revision": snapshot["revision"][:12]}

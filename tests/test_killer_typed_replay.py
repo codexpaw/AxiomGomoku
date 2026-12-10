@@ -38,7 +38,7 @@ def test_ring_save_roundtrip_and_future_evictions(tmp_path):
     assert len(a)==30 and all(getattr(a,n+"_pos") for n in ("win","loss","none"))
     file=tmp_path/"p.pt"
     a.save_to_disk(file)
-    assert replay.read_replay(file)["schema_version"]==6
+    assert replay.read_replay(file)["schema_version"] == 8
     b=replay.KillerReplayBuffer(30)
     assert b.load_from_disk(file)==len(a)
     assert snapshot(a)==snapshot(b)

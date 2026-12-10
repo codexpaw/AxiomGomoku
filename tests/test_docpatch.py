@@ -82,7 +82,9 @@ def test_compact_replay_migrates_and_validates_before_replace():
         np.testing.assert_array_equal(item.candidate_mask,expected[7].reshape(-1)>0.5)
         assert obj._compute_hash_from_feat(item.feat)==obj._compute_hash_from_feat(expected)
         obj.save_to_disk(path)
-        assert read_replay(path)['schema_version']==6
+        archive = read_replay(path)
+        assert archive["schema_version"] == 8
+        assert "policy_buffer" in archive
         assert Path(f"{path}.bak").exists()
         path.write_text("invalid main file")
         recovered=KillerReplayBuffer(20)

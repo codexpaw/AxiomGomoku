@@ -108,8 +108,8 @@ def test_legacy_disallows_unrelated_class_and_preserves_backup(tmp_path, buffer,
     with ZipFile(path) as archive:
         assert "replay.json" in archive.namelist()
         assert not any(name.endswith(".pkl") for name in archive.namelist())
-    assert replay_archive.read_replay(Path(f"{path}.bak"))["schema_version"] == (
-        6)
+    expected_version = 8 if buffer is KillerReplayBuffer else 6
+    assert replay_archive.read_replay(Path(f"{path}.bak"))["schema_version"] == expected_version
 
 
 def test_new_format_rejects_object_arrays(tmp_path):

@@ -45,15 +45,17 @@ class StemCacheLifecycleTest(unittest.TestCase):
             if sync:ready.wait(timeout=20)
             with torch.no_grad():
                 return model.forward_dense(*args[n])
+        # BLAS can differ by a few FP32 ulps between the calling thread and
+        # pool threads. Cache construction and eviction still have exact checks.
         with ThreadPoolExecutor(max_workers=12) as pool:
             jobs=[pool.submit(compute,5,True) for _ in range(12)]
             for job in jobs:
-                torch.testing.assert_close(job.result(),expected[5],rtol=0,atol=0)
+                torch.testing.assert_close(job.result(),expected[5],rtol=2e-6,atol=1e-6)
             self.assertEqual(model.builds,1)
             order=tuple(args)*8
             jobs=[pool.submit(compute,n) for n in order]
             for n,job in zip(order,jobs):
-                torch.testing.assert_close(job.result(),expected[n],rtol=0,atol=0)
+                torch.testing.assert_close(job.result(),expected[n],rtol=2e-6,atol=1e-6)
         self.assertEqual(len(model._dense_indices),8)
 
     def test_copy_deepcopy_pickle_and_apply_own_empty_cache(self):

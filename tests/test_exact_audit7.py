@@ -60,27 +60,47 @@ def test_single_stone_twos_are_not_an_active_tactic():
                 assert not info['planes'][:6].any()
                 assert info['planes'][8 if player==stone else 9].any()
 
-def test_quiet_seed_actually_stops_after_seven_searches(monkeypatch):
-    import queue
+def test_quiet_seed_continues_within_budget_and_only_adds_policy_samples(monkeypatch):
     from training.killer_replay_buffer import KillerReplayBuffer
     from training.train_killer import KillerOpponentPool
-    n=15
-    seed=np.zeros((n,n),np.int32)
-    seed[5,5]=1
-    q=queue.Queue()
-    q.put((seed,-1))
-    pool=KillerOpponentPool(None,KillerFeatureEncoder(),KillerReplayBuffer(20),torch.device('cpu'),seed_queue=q)
-    steps=[(r,c) for r in (0,5,10) for c in (0,5,10) if (r,c)!=(5,5)][:7]
+
+    n = 19
+    seed = np.zeros((n, n), np.int32)
+    seed[5, 5] = 1
+    replay = KillerReplayBuffer(100)
+    pool = KillerOpponentPool(
+        None, KillerFeatureEncoder(), replay, torch.device("cpu"),
+        num_simulations=1,
+    )
+
     class Trace:
-        last_proof=None
-        count=0
-        def clear_transposition_table(self): pass
-        def search(self,board,**kw):
-            r,c=steps[self.count]
-            self.count+=1
-            p=np.zeros(n*n,np.float32); p[r*n+c]=1
-            return np.array([.33,.33,.34]),p,r*n+c
-    m=Trace()
-    monkeypatch.setattr(pool,'get_thread_mcgs',lambda:m)
-    assert pool.generate_single_game()==0
-    assert m.count==7
+        last_proof = None
+
+        def __init__(self):
+            self.budgets = []
+
+        def clear_transposition_table(self):
+            pass
+
+        def search(self, board, *, num_simulations, root_exploration, **kwargs):
+            self.budgets.append(num_simulations)
+            assert root_exploration
+            # Spacing out the stones keeps the rollout nonterminal. Use a
+            # legal-move iterator independent of the expected search count.
+            move = next(r * n + c for r in range(0, n, 5) for c in range(0, n, 5)
+                        if board.is_legal_move(r, c))
+            policy = np.zeros(n * n, np.float32)
+            policy[move] = 1
+            return np.array([.33, .33, .34]), policy, move
+
+    trace = Trace()
+    monkeypatch.setattr(pool, "get_thread_mcgs", lambda: trace)
+    added = pool.generate_single_game(seed=(seed, -1))
+
+    # Each search costs at least one simulation and the game-wide budget is 12.
+    assert trace.budgets == [1] * 12
+    assert 0 < added == len(replay.policy_buffer) < len(trace.budgets)
+    assert not (len(replay.win_buffer) or len(replay.loss_buffer) or len(replay.none_buffer))
+    for row in replay.policy_buffer:
+        assert not row.verified and not row.belief.any()
+        assert row.target_move >= 0 and row.candidate_mask[row.target_move]

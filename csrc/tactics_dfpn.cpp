@@ -955,12 +955,12 @@ auto GeniusPastimeSolver::Impl::dfpn_or(int attacker, int depth, int max_ply, At
                 if (ex.proof && ex.proof->depth <= max_ply - depth) {
                     ++stats->exact_proof_hits;
                     const int ex_depth = ex.proof->depth;
-                    dfpn_store(key, check, meta, remaining, 0, INF_PN, ex.proof->my_move, false, false, ex_depth);
+                    dfpn_store(key, check, meta, remaining, 0, INF_PN, ex.proof->my_move, false, false, ex_depth, false, d4_frame);
                     return {0, INF_PN, ex.proof->my_move, false, true, false, ex_depth};
                 }
                 if (ex.failed_plies >= max_ply - depth && def_budget == 0) {
                     ++stats->tt_depth_hits;
-                    dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, true, false);
+                    dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, true, false, 0, false, d4_frame);
                     return {INF_PN, 0, -1, true, true, false};
                 }
             }
@@ -1150,14 +1150,10 @@ auto GeniusPastimeSolver::Impl::dfpn_or(int attacker, int depth, int max_ply, At
                     pending_quiet.intersect(envelope);
                     defender_fork_projection=true;
                 }
-                if (!touched_out && moves[attacker][1].empty()) {
-                    Moves escape;
-                    if (tempo_three_escape(defender,escape)) {
-                        auto preserve=moves[attacker][0];
-                        preserve.add(escape);
-                        pending_quiet.intersect(preserve);
-                        defender_fork_projection=true;
-                    }
+                if (!touched_out) {
+                    const auto refuted = tempo_three_quiet_losses(attacker, pending_quiet);
+                    pending_quiet.remove(refuted);
+                    defender_fork_projection |= !refuted.empty();
                 }
                 pending_quiet_count=pending_quiet.count();
                 quiet_unclassified = pending_quiet_count!=0;
@@ -1686,7 +1682,7 @@ auto GeniusPastimeSolver::Impl::dfpn_and(int attacker, int depth, int max_ply, A
                             ++stats->vct_transfer_hits;
                             omitted_win_plies = 1 + zone_p->depth;
                             if (replies.empty()) {
-                                dfpn_store(key, check, meta, remaining, 0, INF_PN, -1, false, false, omitted_win_plies);
+                                dfpn_store(key, check, meta, remaining, 0, INF_PN, -1, false, false, omitted_win_plies, false, d4_frame);
                                 return {0, INF_PN, -1, false, false, false, omitted_win_plies};
                             }
                         } else {
@@ -1699,7 +1695,7 @@ auto GeniusPastimeSolver::Impl::dfpn_and(int attacker, int depth, int max_ply, A
                         ++stats->vcf_transfer_hits;
                         omitted_win_plies = 1 + latent->depth;
                         if (replies.empty()) {
-                            dfpn_store(key, check, meta, remaining, 0, INF_PN, -1, false, false, omitted_win_plies);
+                            dfpn_store(key, check, meta, remaining, 0, INF_PN, -1, false, false, omitted_win_plies, false, d4_frame);
                             return {0, INF_PN, -1, false, false, false, omitted_win_plies};
                         }
                     } else {
@@ -1707,7 +1703,7 @@ auto GeniusPastimeSolver::Impl::dfpn_and(int attacker, int depth, int max_ply, A
                     }
                 } else if (was_defense) {
                     if (rank_three_refutation(attacker, remaining)) {
-                        dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, true, false, 0, true);
+                        dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, true, false, 0, true, d4_frame);
                         return {INF_PN, 0, -1, true, false, false};
                     }
                     replies = legal;
@@ -1716,7 +1712,7 @@ auto GeniusPastimeSolver::Impl::dfpn_and(int attacker, int depth, int max_ply, A
                     return {INF_PN, 0, -1, true, true, false};
                 }
             } else {
-                dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, false);
+                dfpn_store(key, check, meta, remaining, INF_PN, 0, -1, false, false, 0, false, d4_frame);
                 return {INF_PN, 0, -1, false, false, false};
             }
         }
@@ -1871,7 +1867,12 @@ auto GeniusPastimeSolver::Impl::dfpn_and(int attacker, int depth, int max_ply, A
             aggregate(pending_forcing,n_forcing,2u);
             aggregate(pending_other,n_other,3u);
             const uint32_t clamped_pn = uint32_t(std::min<uint64_t>(INF_PN, sum_pn));
-            best_reply = pending?pending->first():ordered_replies[best_i];
+            // A parallel support plan can close every deferred reply
+            // before any explicit child exists. Its proof, not index -1,
+            // supplies the terminal value for that empty AND frontier.
+            best_reply = pending ? pending->first() : detail::dfpn_child_move_or_none(ordered_replies, best_i);
+            if (best_reply < 0 && (clamped_pn != 0 || omitted_win_plies == 0))
+                return {1, 1, -1, true, any_tt, false};
 
             last_pn = clamped_pn; last_dn = min_dn;
             if (clamped_pn == 0 || min_dn == 0 || clamped_pn >= th_pn || min_dn >= th_dn) {

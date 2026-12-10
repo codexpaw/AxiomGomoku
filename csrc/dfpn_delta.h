@@ -4,6 +4,12 @@
 #include <limits>
 namespace gomoku::detail {
 
+template<class Moves>
+int dfpn_child_move_or_none(const Moves& moves, int index) {
+    return index >= 0 && static_cast<unsigned>(index) < moves.size() ? moves[index] : -1;
+}
+
+
 // Low-overhead exact delayed repair: only a worsened old top-two member
 // can invalidate the cached pair. Unselected changes otherwise take O(1);
 // repair by scan once at the next query, not on every intermediate update.

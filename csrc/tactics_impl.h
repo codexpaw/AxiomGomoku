@@ -2782,7 +2782,7 @@ struct GeniusPastimeSolver::Impl {
         out.set(k.end1); out.set(k.end2);
         return out;
     }
-    bool tempo_three_escape(int p, Moves& escape) {
+    int tempo_three_witness(int p, Moves& escape) {
         auto threes=fast_three_candidates(p);
         threes.remove(moves[p][1]);
         for (int m; (m=threes.pop())>=0;) {
@@ -2802,9 +2802,29 @@ struct GeniusPastimeSolver::Impl {
                 if (first) { common=cut; first=false; }
                 else common.intersect(cut);
             });
-            if (!first && common.empty()) { escape=footprint; return true; }
+            if (!first && common.empty()) { escape=footprint; return m; }
         }
-        return false;
+        return -1;
+    }
+
+    // Only called when it is the attacker's turn, with no forced five
+    // reply (a defender with an immediate five is handled by the caller).
+    // moves[p][k] holds the free cells of clean (k+2)-stone five windows.
+    // If q avoids every two-stone window and there is already no clean
+    // three-/four-stone window, q cannot give its side a clean three.
+    // The defender plays the witness gain m. A reply can still intersect
+    // that witness, but it cannot create an immediate winning square:
+    // doing so would need an existing three-stone window. An empty common
+    // cut then leaves a defender fork with at least two winning endpoints.
+    // The original quiet move must not touch any witness square either.
+    Moves tempo_three_quiet_losses(int attacker, Moves quiet) {
+        if (!moves[attacker][1].empty() || !moves[attacker][2].empty()) return {};
+        quiet.remove(moves[attacker][0]);
+        if (quiet.empty()) return {};
+        Moves escape;
+        if (tempo_three_witness(1-attacker, escape) < 0) return {};
+        quiet.remove(escape);
+        return quiet;
     }
 
     static Proof combine(int m, Defense&& defense) {

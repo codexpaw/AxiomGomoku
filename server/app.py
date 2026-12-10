@@ -25,6 +25,8 @@ from mcgs.killer_mcgs import KillerMCGS
 from model.killer_feature_encoder import KillerFeatureEncoder
 from engine import genius_tss_ext
 from training.persistence import load_checkpoint_data
+from mcgs.tactical_expert import TacticalMix
+from server.play_teacher import WebTacticalTeacher
 from runtime_config import ROOT, precision, project_path, startup_inference_lock
 import time
 
@@ -115,11 +117,29 @@ current_ai_mode = "mcts"  # 'heuristic' or 'mcts'
 current_proven_black = None
 current_play_simulations = WEB_PLAY_SIMULATIONS
 current_policy_prior = WEB_POLICY_PRIOR
+web_teacher = WebTacticalTeacher(CHECKPOINT_DIR, device)
+
+
+class PlayTeacherSettings(BaseModel):
+    enabled: bool = False
+    root_cap: float = Field(0.25, ge=0, le=0.25, allow_inf_nan=False)
+    leaf_cap: float = Field(0.10, ge=0, le=0.10, allow_inf_nan=False)
+    win_threshold: float = Field(0.75, ge=0.50, le=0.99, allow_inf_nan=False)
+    policy_threshold: float = Field(0.35, ge=0, le=0.95, allow_inf_nan=False)
+    policy_margin: float = Field(0.30, ge=0.01, le=1.0, allow_inf_nan=False)
+    power: float = Field(2.0, ge=1, le=4, allow_inf_nan=False)
+
+    def mix(self):
+        return TacticalMix(**self.model_dump(exclude={"enabled"}))
+
+
+current_play_teacher = PlayTeacherSettings()
 
 
 class PlaySearchSettings(BaseModel):
     simulations: Optional[int] = Field(None, ge=1, le=100000)
     policy_prior: Optional[float] = Field(None, ge=0.0, le=1.0, allow_inf_nan=False)
+    teacher: Optional[PlayTeacherSettings] = None
 
 
 class MoveRequest(PlaySearchSettings):
@@ -145,11 +165,13 @@ board_lock = startup_inference_lock
 
 
 def _apply_play_settings(req: PlaySearchSettings) -> None:
-    global current_play_simulations, current_policy_prior
+    global current_play_simulations, current_policy_prior, current_play_teacher
     if req.simulations is not None:
         current_play_simulations = req.simulations
     if req.policy_prior is not None:
         current_policy_prior = req.policy_prior
+    if req.teacher is not None:
+        current_play_teacher = req.teacher
 
 
 @app.get("/")
@@ -506,10 +528,17 @@ def _execute_ai_move() -> Dict[str, Any]:
             ownership_map = np.zeros((size, size), dtype=np.float32)
         else:
             searched = True
-            action_probs, winrate_val, ownership_map, _ = mcts.search(
-                current_board, num_simulations=current_play_simulations, temperature=0.0, target_size=size,
-                anneal_lambda=current_policy_prior, batch_k=16
-            )
+            opts = current_play_teacher
+            advisor = (web_teacher.configure(size, opts.mix())
+                       if opts.enabled and (opts.root_cap > 0 or opts.leaf_cap > 0) else None)
+            mcts.tactical_expert = advisor
+            try:
+                action_probs, winrate_val, ownership_map, _ = mcts.search(
+                    current_board, num_simulations=current_play_simulations, temperature=0.0, target_size=size,
+                    anneal_lambda=current_policy_prior, batch_k=16,
+                )
+            finally:
+                mcts.tactical_expert = None
 
             best_idx = int(np.argmax(action_probs))
             ai_row = int(best_idx // size)
@@ -565,7 +594,10 @@ def _build_state_response(precomputed_analysis: Optional[Dict[str, Any]] = None)
         "human_player": int(human_player),
         "ai_mode": current_ai_mode,
         "rule": current_board.rule,
-        "play_search": {"simulations": current_play_simulations, "policy_prior": current_policy_prior},
+        "play_search": {
+            "simulations": current_play_simulations, "policy_prior": current_policy_prior,
+            "teacher": {**current_play_teacher.model_dump(), **web_teacher.status(size)},
+        },
         "last_move": [int(x) for x in current_board.last_move] if current_board.last_move is not None else None,
         "move_history": [[int(r), int(c)] for r, c in current_board.move_history],
         "is_game_over": bool(current_board.is_game_over),

@@ -1,5 +1,6 @@
 """Frozen per-round KillerNet teacher and sparse, non-proof MCGS hints."""
 from collections import OrderedDict
+from dataclasses import dataclass
 import hashlib
 import logging
 from pathlib import Path
@@ -31,35 +32,69 @@ def freeze_teacher(checkpoint_dir, round_base, expected=None):
     if expected:
         raise FileNotFoundError(f"Pinned Killer teacher is missing: {snapshot}")
     for name in ("killer_net_best.pt", "killer_net_latest.pt"):
-        source = root / "killer" / name
         try:
-            checkpoint = load_checkpoint_data(source)
+            data = read_trained_teacher(root / "killer" / name, round_base)
         except FileNotFoundError:
             continue
-        if int(checkpoint.get("step_count", 0)) <= 0:
-            continue
-        state = {k.removeprefix("_orig_mod."): v for k, v in checkpoint["model_state"].items()}
-        h = hashlib.sha256()
-        for key, value in sorted(state.items()):
-            if not torch.isfinite(value).all():
-                raise ValueError(f"Non-finite Killer teacher tensor: {key}")
-            h.update(repr((key, str(value.dtype), tuple(value.shape))).encode())
-            h.update(memoryview(value.contiguous().reshape(-1).view(torch.uint8).numpy()))
-        data = {"revision": h.hexdigest(), "round_base": round_base, "model_state": state,
-                "source": name, "step_count": int(checkpoint["step_count"])}
-        save_torch(data, snapshot)
-        return data
+        if data is not None:
+            save_torch(data, snapshot)
+            return data
     return None
 
 
-def hints_from_predictions(policy, outcome, masks, *, root):
+def read_trained_teacher(source, round_base=0):
+    """Read a trained checkpoint without publishing a round snapshot."""
+    checkpoint = load_checkpoint_data(source)
+    step = int(checkpoint.get("step_count", 0))
+    if step <= 0:
+        return None
+    state = {k.removeprefix("_orig_mod."): v for k, v in checkpoint["model_state"].items()}
+    h = hashlib.sha256()
+    for key, value in sorted(state.items()):
+        if not torch.isfinite(value).all():
+            raise ValueError(f"Non-finite Killer teacher tensor: {key}")
+        h.update(repr((key, str(value.dtype), tuple(value.shape))).encode())
+        h.update(memoryview(value.contiguous().reshape(-1).view(torch.uint8).numpy()))
+    return {"revision": h.hexdigest(), "round_base": round_base, "model_state": state,
+            "source": source.name, "step_count": step}
+
+
+@dataclass(frozen=True)
+class TacticalMix:
+    root_cap: float = 0.25
+    leaf_cap: float = 0.10
+    win_threshold: float = 0.75
+    policy_threshold: float = 0.35
+    policy_margin: float = 0.30
+    power: float = 2.0
+
+
+DEFAULT_MIX = TacticalMix()
+
+
+@dataclass(frozen=True)
+class ConfiguredTeacher:
+    """Per-consumer immutable controls; shared raw predictions may be reused."""
+    expert: "TacticalExpert"
+    mix: TacticalMix
+
+    @property
+    def revision(self):
+        return self.expert.revision, self.mix
+
+    def session(self, size, target):
+        return self.expert.session(size, target, mix=self.mix)
+
+
+
+def hints_from_predictions(policy, outcome, masks, *, root, mix=DEFAULT_MIX):
     """Global WIN and policy sharpness are gating signals, not point-win odds."""
     hints = torch.zeros((len(policy), 2), dtype=torch.float32)
     hints[:, 0] = -1
     for i, (p, o, mask) in enumerate(zip(policy, outcome, masks, strict=True)):
         if not np.isfinite(p).all() or not np.isfinite(o).all() or min(o) < 0 or max(o) > 1:
             continue
-        if o[0] <= 0.75 or (p < 0).any() or np.count_nonzero(mask) <= 1:
+        if o[0] <= mix.win_threshold or (p < 0).any() or np.count_nonzero(mask) <= 1:
             continue
         p = np.where(mask, p, 0)
         mass = p.sum()
@@ -68,8 +103,11 @@ def hints_from_predictions(policy, outcome, masks, *, root):
         p = p / mass
         pick = int(np.argmax(p))
         first, second = p[pick], np.partition(p, -2)[-2]
-        beta = ((0.25 if root else 0.10) * ((o[0] - 0.75) / 0.25) ** 2
-                * np.clip((first - 0.35) / 0.65, 0, 1) * np.clip((first - second) / 0.30, 0, 1))
+        cap = mix.root_cap if root else mix.leaf_cap
+        confidence = ((o[0] - mix.win_threshold) / (1.0 - mix.win_threshold)) ** mix.power
+        policy_gate = np.clip((first - mix.policy_threshold) / (1.0 - mix.policy_threshold), 0, 1)
+        margin_gate = np.clip((first - second) / mix.policy_margin, 0, 1)
+        beta = cap * confidence * policy_gate * margin_gate
         if beta > 0:
             hints[i, 0] = pick
             hints[i, 1] = beta
@@ -158,7 +196,7 @@ class TacticalExpert:
         merged = torch.cat((out["policy_probs"].float(), out["outcome_probs"].float()), -1).cpu().numpy()
         return merged[:, :-3], merged[:, -3:]
 
-    def session(self, size, target):
+    def session(self, size, target, *, mix=DEFAULT_MIX):
         """Per-search controls; the identity key is exact and canonical."""
         remaining = 16
         leaf_seconds = 0.0
@@ -170,6 +208,8 @@ class TacticalExpert:
             started = time.perf_counter()
             hints = torch.zeros((len(features), 2), dtype=torch.float32)
             hints[:, 0] = -1
+            if (mix.root_cap if root else mix.leaf_cap) <= 0:
+                return hints
             if not root and (not remaining or leaf_seconds >= 0.012):
                 return hints
             planes = features.numpy()
@@ -223,7 +263,7 @@ class TacticalExpert:
                 indices = [i for i, _, _, _ in records]
                 entries = [fresh[i] if saved is None else saved for i, _, _, saved in records]
                 pol, out, _ = zip(*entries)
-                got = hints_from_predictions(pol, out, masks[indices].reshape(len(indices), -1), root=root)
+                got = hints_from_predictions(pol, out, masks[indices].reshape(len(indices), -1), root=root, mix=mix)
                 valid = got[:, 0] >= 0
                 pos = got[valid, 0].to(torch.int64)
                 got[valid, 0] = ((pos // size + shift) * target + pos % size + shift).to(got.dtype)

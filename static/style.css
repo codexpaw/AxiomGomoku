@@ -48,3 +48,11 @@ button,input{font:inherit} button{cursor:pointer} button:disabled{opacity:.55;cu
 .board-identity .eyebrow{font-family:"Cascadia Mono",Consolas,monospace}
 
 .play-search-settings{padding:10px 0;border-top:1px solid var(--border-color)}.play-search-settings label{display:flex;justify-content:space-between;gap:6px;margin:8px 0 5px}.play-search-settings input[type=number]{width:100%;padding:7px 9px;font:inherit;color:var(--text-main);background:var(--bg-secondary);border:1px solid var(--border-color);border-radius:5px}.play-search-settings input[type=range]{width:100%;accent-color:var(--accent-color);margin:4px 0}.play-search-hint{font-size:calc(11px * var(--font-scale,1));color:var(--text-muted);margin-top:5px}.play-search-settings input:disabled{opacity:.5}
+
+/* The web teacher is separate from the NN/spatial prior split above. */
+.play-teacher-settings{min-width:0;margin:14px 0 0;padding:8px 10px 10px;border:1px solid var(--border-color);border-radius:8px}
+.play-teacher-settings legend{padding:0 4px;color:var(--text-main);font-weight:600}
+.play-teacher-settings p{margin:4px 0 8px;line-height:1.45}
+.play-teacher-settings .play-teacher-switch{justify-content:flex-start;align-items:center;gap:8px}
+.play-teacher-settings input[type=checkbox]{accent-color:var(--accent-color);margin:0}
+.play-teacher-advanced summary{cursor:pointer;color:var(--text-muted);font-size:calc(12px * var(--font-scale,1));margin:8px 0}

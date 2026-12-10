@@ -472,10 +472,57 @@ document.addEventListener("DOMContentLoaded", () => {
     const playSims = document.getElementById("play-simulations");
     const playPrior = document.getElementById("play-policy-prior");
     let playSettingsSupported = false, playRule = "freestyle";
+    const teacherPanel = document.getElementById("play-teacher-settings");
+    const teacherToggle = document.getElementById("play-teacher-enabled");
+    const teacherStatus = document.getElementById("play-teacher-status");
+    const teacherInputs = [
+        ["root_cap", "root", 100], ["leaf_cap", "leaf", 100],
+        ["win_threshold", "win", 100], ["policy_threshold", "policy", 100],
+        ["policy_margin", "margin", 100], ["power", "power", 1],
+    ].map(([key, id, scale]) => ({
+        key, scale, node: document.getElementById("play-teacher-" + id),
+        readout: document.getElementById("play-teacher-" + id + "-value"),
+    }));
+    let teacherState = null;
+
+    function refreshTeacherSettings(enabled) {
+        teacherPanel.hidden = !teacherState;
+        if (!teacherState) return;
+        const available = enabled && teacherState.native_supported && teacherState.checkpoint_present;
+        teacherToggle.disabled = !available;
+        for (const {node, readout, scale} of teacherInputs) {
+            node.disabled = !(available && teacherToggle.checked);
+            readout.textContent = node.value + (scale === 100 ? "%" : "");
+        }
+
+        const backend = {tensorrt: "TensorRT", tensorrt_rtx: "TensorRT-RTX", pytorch: "PyTorch"}[teacherState.backend];
+        const source = teacherState.source ? " · Killer 第 " + teacherState.source.step + " 步" : "";
+        const maxIsZero = teacherInputs.slice(0, 2).every(({node}) => Number(node.value) === 0);
+        let status;
+        if (!teacherState.native_supported) status = "当前原生扩展不支持算杀教师，请重编译后重启";
+        else if (!teacherState.checkpoint_present) status = "未找到 Killer 权重，无法开启";
+        else if (teacherToggle.checked && maxIsZero) status = "根和叶的加权上限均为 0，本局不注入教师先验";
+        else if (backend) status = teacherToggle.checked
+            ? (backend + " 已就绪" + (backend === "PyTorch" ? "（同权重回退）" : "") + source)
+            : ("软加权已关 · " + backend + " 已加载" + source);
+        else if (teacherState.error) status = "教师加载失败，本局继续用主模型和原生证明";
+        else if (!teacherState.cuda) status = "当前使用 CPU；开启后用 PyTorch";
+        else if (!teacherState.tensorrt_size) status = "此棋盘尺寸不使用 TensorRT，开启后用 PyTorch";
+        else if (!teacherState.runtime_present) status = "未检测到 TensorRT 运行时，开启后用 PyTorch";
+        else if (teacherState.cached_plan_present) status = "发现 TensorRT 缓存，开启后核对权重与显卡";
+        else status = "检测到 TensorRT 运行时，首次开启后构建引擎";
+        if (isSubmitting && teacherToggle.checked && !backend && !maxIsZero && enabled === false
+            && teacherState.checkpoint_present && !teacherState.error) {
+            status += " · 正在处理";
+        }
+        teacherStatus.textContent = status;
+    }
+
     function refreshPlaySettings() {
         const isMcts=document.getElementById("btn-ai-mcts").classList.contains("active");
         const enabled=playSettingsSupported&&isMcts&&playRule==="freestyle"&&!isSubmitting;
         playSims.disabled=playPrior.disabled=!enabled;
+        refreshTeacherSettings(enabled);
         document.getElementById("play-policy-value").textContent=playPrior.value+"%";
         document.getElementById("play-prior-spatial").textContent="空间先验 "+(100-Number(playPrior.value))+"%";
         document.getElementById("play-settings-status").textContent=!playSettingsSupported?"重启服务后启用":!isMcts||playRule!=="freestyle"?"仅自由规则神经网络对弈使用":"下一次 AI 搜索生效";
@@ -484,9 +531,17 @@ document.addEventListener("DOMContentLoaded", () => {
         if(!playSettingsSupported)return {};
         const n=Number(playSims.value);
         if(!Number.isInteger(n)||n<1||n>100000)throw new Error("模拟次数必须为 1–100000 的整数");
-        return {simulations:n,policy_prior:Number(playPrior.value)/100};
+        const payload = {simulations:n, policy_prior:Number(playPrior.value)/100};
+        if (teacherState) {
+            payload.teacher = {enabled: teacherToggle.checked};
+            for (const {key, node, scale} of teacherInputs) payload.teacher[key] = Number(node.value) / scale;
+        }
+        return payload;
     }
     playPrior.addEventListener("input",refreshPlaySettings);
+    teacherToggle.addEventListener("change", refreshPlaySettings);
+    for (const {node} of teacherInputs) node.addEventListener("input", refreshPlaySettings);
+
     playSims.addEventListener("change",()=>{if(!playSims.checkValidity()){playSims.reportValidity();playSims.value=String(Math.max(1,Math.min(100000,Math.round(Number(playSims.value)||1400))));}});
     canvas.addEventListener("click", async (e) => {
         if (isGameOver || currentPlayer !== humanPlayer || isSubmitting) return;
@@ -611,6 +666,13 @@ document.addEventListener("DOMContentLoaded", () => {
         if(playSettingsSupported){
             playSims.value=String(data.play_search.simulations);
             playPrior.value=String(Math.round(data.play_search.policy_prior*100));
+        }
+        teacherState = data.play_search?.teacher || null;
+        if (teacherState) {
+            teacherToggle.checked = Boolean(teacherState.enabled);
+            for (const {key, node, scale} of teacherInputs) {
+                node.value = String(Math.round(teacherState[key] * scale * 10) / 10);
+            }
         }
         refreshPlaySettings();
         lastMove = data.last_move;

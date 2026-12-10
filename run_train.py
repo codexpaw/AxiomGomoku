@@ -64,7 +64,10 @@ def main():
     parser.add_argument("--full-search-prob", type=float, default=0.10)
     parser.add_argument("--warmup-samples", type=int, default=1024)
     parser.add_argument("--source", choices=("auto", "self_play", "vs_heuristic"), default="auto")
-    parser.add_argument("--exit-after-training", action="store_true")
+    server_lifetime = parser.add_mutually_exclusive_group()
+    server_lifetime.add_argument("--exit-after-training", action="store_true", default=True)
+    server_lifetime.add_argument("--keep-server-after-training", action="store_false", dest="exit_after_training",
+                                 help="Keep the web UI up after a completed round")
     args = parser.parse_args()
     if min(args.steps, args.batch_size, args.fast_sims, args.deep_sims, args.warmup_samples) < 1:
         parser.error("steps, batch size, search budgets and warmup must be positive")
@@ -96,6 +99,12 @@ def main():
     errors = []
 
     def run_training():
+        from runtime_config import project_path
+        from training.persistence import training_writer
+        with training_writer(project_path("GOMOKU_CHECKPOINT_DIR", "checkpoints")):
+            run_owned_training()
+
+    def run_owned_training():
         nonlocal trainer
         from training.train import GomokuTrainer
 
@@ -143,6 +152,11 @@ def main():
                 active.pacing_cond.notify_all()
 
     class TrainingServer(uvicorn.Server):
+        async def startup(self, sockets=None):
+            await super().startup(sockets=sockets)
+            if self.started and not self.should_exit and not stop_requested.is_set():
+                worker.start()
+
         def handle_exit(self, sig, frame):
             # Uvicorn can still be draining requests. Signal the training
             # workers now, rather than after the web server has stopped.
@@ -160,14 +174,14 @@ def main():
         return
 
     worker = threading.Thread(target=training_worker, name="gomoku-trainer")
-    worker.start()
     try:
         server.run()
     except KeyboardInterrupt:
         pass
     finally:
         request_training_stop()
-        worker.join()
+        if worker.ident is not None:
+            worker.join()
     if errors:
         raise RuntimeError("Training worker failed") from errors[0]
 

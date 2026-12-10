@@ -69,7 +69,7 @@ class PureMCGS:
         mlh_weight: float = 0.05,
         draw_utility: float = 0.0,
         batch_infer=None,
-        root_proof_ms: float = 12.0,
+        root_proof_ms: float = 100.0,
     ):
         self.model = model
         self.encoder = encoder
@@ -83,6 +83,7 @@ class PureMCGS:
         self.mlh_weight = float(mlh_weight)
         self.draw_utility = float(draw_utility)
         self.batch_infer = batch_infer
+        self.tactical_expert = None
         self._last_root_player = None
         self.autocast_dtype = precision(self.device)
         self.weight_version = None
@@ -115,9 +116,12 @@ class PureMCGS:
     def _search_snapshot(self, board, fast_board, target_size, ownership, run):
         raw = getattr(self.model, "_orig_mod", self.model)
         tracked = hasattr(raw, "_search_revision")
+        expert = getattr(self, "tactical_expert", None)
+        expert_revision = None if expert is None else expert.revision
 
         def version():
-            return raw._search_revision if tracked else tuple(p._version for p in raw.parameters())
+            weights = raw._search_revision if tracked else tuple(p._version for p in raw.parameters())
+            return weights if expert_revision is None else (weights, expert_revision)
 
         def attempt(*, frozen=False):
             current = version()
@@ -130,15 +134,26 @@ class PureMCGS:
             callback, *probes = self._make_eval_callback(
                 board, fast_board, target_size, need_ownership=ownership, **kwargs,
             )
-            def consistent_callback(features, mask):
+            advisor = None if expert is None else expert.session(board.size, target_size)
+
+            def evaluate(features, mask, root=False):
+                result = callback(features, mask)
+                if advisor is None:
+                    return result
+                return (*result, advisor(features, mask, root))
+
+            def consistent_callback(features, mask, root=False):
                 if version() != current:
                     raise _WeightsChangedDuringSearch
-                result = callback(features, mask)
+                result = evaluate(features, mask, root)
                 if version() != current:
                     raise _WeightsChangedDuringSearch
                 return result
 
-            result = run(callback if frozen else consistent_callback)
+            selected = evaluate if frozen else consistent_callback
+            if advisor is not None:
+                selected._tactical_expert = True
+            result = run(selected)
             if version() != current:
                 raise _WeightsChangedDuringSearch
             return result, probes

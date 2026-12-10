@@ -63,6 +63,7 @@ class OpponentPool:
         except FileNotFoundError:
             self.heuristic_bot = None
         self.batch_infer = batch_infer
+        self.tactical_expert = None
         self.mcts = BatchedMCGS(model, encoder, device, model_lock=self.model_lock, batch_infer=batch_infer)
         # Historical champion pool for league play
         self.champion_model: Optional[KataGoGomokuNet] = None
@@ -171,6 +172,9 @@ class OpponentPool:
         # Ensure thread-local MCTS starts every fresh game with a clean slate
         thread_mcts = self.get_thread_mcts()
         thread_mcts.clear_transposition_table()
+        expert = getattr(self, "tactical_expert", None)
+        if expert is not None or hasattr(thread_mcts, "tactical_expert"):
+            thread_mcts.tactical_expert = expert if expert is not None and random.random() >= 0.20 else None
 
         if source_mode == "auto":
             if is_retraining or progress >= 0.10:

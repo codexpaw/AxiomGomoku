@@ -199,6 +199,7 @@ class GomokuTrainer:
         self.latest_composite_winrate = 0.0
         self.current_anneal_lambda = 0.05
         self.round_retraining = False
+        self.teacher_revision = None
 
         # Main pacing is per game. Tactical pacing is per fresh replay batch.
         self.pacing_lock = threading.Lock()
@@ -496,6 +497,27 @@ class GomokuTrainer:
             print("🔄 Retraining Mature Phase: Self-play dynamically alternating between 15x15 and 19x19 boards!")
             print(f"📈 NN-Prior: 50% -> 100% (S-curve Anneal over new {total_steps} steps)\n")
 
+        # Main round identity derives from global step minus progress, not the
+        # command's requested steps. It is stable through interruption/resume.
+        self.teacher_revision = None
+        self.opponent_pool.tactical_expert = None
+        teacher_disabled_at_start = (is_interrupted_run and "teacher_revision" in ckpt_info and
+                                     ckpt_info["teacher_revision"] is None)
+        if self.round_retraining and not teacher_disabled_at_start:
+            from mcgs.tactical_expert import TacticalExpert, freeze_teacher
+            base = resumed_step - saved_round_curr if is_interrupted_run else resumed_step
+            snapshot = freeze_teacher(self.save_dir, base,
+                                      ckpt_info.get("teacher_revision") if is_interrupted_run else None)
+            if snapshot is not None:
+                from engine import mcgs_fast_ext
+                if getattr(mcgs_fast_ext, "TACTICAL_EXPERT_ABI", 0) != 1:
+                    raise RuntimeError("Rebuild mcgs_fast_ext: this extension does not support the round teacher")
+                self.opponent_pool.tactical_expert = TacticalExpert(snapshot, self.save_dir, self.device)
+                self.teacher_revision = snapshot["revision"]
+            else:
+                print("[Killer teacher] No trained checkpoint available; native proofs and main search remain active.",
+                      flush=True)
+
         warmup_steps = round_warmup(curr_target_total)
         for group in self.optimizer.param_groups:
             group["initial_lr"] = group["lr"] = group.get("base_lr", self.lr)
@@ -518,7 +540,7 @@ class GomokuTrainer:
         # Restore weights, curriculum, schedules and credits BEFORE generating
         # any new replay samples. Both progress consumers use the current round.
         self._set_training_progress(resumed_step, saved_round_curr, curr_target_total, self.round_retraining)
-        if len(self.replay_buffer) < self.warmup_samples:
+        if resumed_step < final_target_step and len(self.replay_buffer) < self.warmup_samples:
             print(f"Populating replay to {self.warmup_samples:,} positions")
             while len(self.replay_buffer) < self.warmup_samples:
                 current_board_size = self.curriculum.sample_board_size()
@@ -547,7 +569,8 @@ class GomokuTrainer:
                 self.grant_training_credits(1)
         print(f"✅ Buffer ready with {len(self.replay_buffer):,} augmented states.")
 
-        if self.compile_enabled and self.device.type == "cuda" and not self.stop_event.is_set():
+        if (resumed_step < final_target_step and self.compile_enabled and self.device.type == "cuda"
+                and not self.stop_event.is_set()):
             with startup_inference_lock:
                 print("Warming up main model training graph.")
                 warm_packed_training_forward(
@@ -605,21 +628,23 @@ class GomokuTrainer:
             print("\n" + "=" * 80)
             print(f"💾 [{reason}] Gracefully saving current training state at Step {last_updated_step}...")
             saved_run_step = last_updated_step - (resumed_step - saved_round_curr if is_interrupted_run else resumed_step)
-            self.save_checkpoint("latest_model.pt", last_updated_step, best_winrate, round_total_steps=curr_target_total, round_curr_step=saved_run_step, is_interrupted=(not is_completed), is_training_completed=is_completed)
             _flush_replays()
             self.killer_trainer.save_checkpoint("killer_net_latest.pt")
+            # Mark the main round committed only after dependent snapshots/replays are durable.
+            self.save_checkpoint("latest_model.pt", last_updated_step, best_winrate, round_total_steps=curr_target_total, round_curr_step=saved_run_step, is_interrupted=(not is_completed), is_training_completed=is_completed)
             self._save_metrics_log()
             print(f"💾 Saved {len(self.replay_buffer):,} main + {len(self.killer_buffer):,} Killer AI samples safely to disk.")
             print("✅ You can resume training anytime with: python run_train.py --mode train")
             print("=" * 80 + "\n")
             has_saved = True
 
-        print(f"⚡ Launching {num_workers} Async Self-Play Producer Thread + {self.killer_workers} Killer MCGS Workers...\n")
-        for w in workers:
-            w.start()
-        for worker in killer_threads:
-            worker.start()
-        workers.extend(killer_threads)
+        if resumed_step < final_target_step:
+            print(f"⚡ Launching {num_workers} Async Self-Play Producer Thread + {self.killer_workers} Killer MCGS Workers...\n")
+            workers.extend(killer_threads)
+            for worker in workers:
+                worker.start()
+        else:
+            workers = []
 
         try:
             step = resumed_step
@@ -946,7 +971,20 @@ class GomokuTrainer:
                         self.killer_trainer.step_count,
                     )
 
+            if self._worker_error is not None:
+                raise RuntimeError("A background worker failed before the round could finish") from self._worker_error
+
             if last_updated_step == final_target_step and not self.stop_event.is_set():
+                # A stop during final evaluation leaves all optimizer steps
+                # written but the round uncommitted. Re-run just the final gate.
+                if arena is not None and assessment is None and resumed_step == final_target_step:
+                    eval_size = self.eval_board_size if self.eval_board_size is not None else self.curriculum.eval_board_size
+                    assessment = arena.submit(
+                        self._evaluate_snapshot, final_target_step, eval_size,
+                        self._cpu_weights(self.raw_model), self._cpu_weights(self.killer_trainer.raw_model),
+                        ArenaCancellation(self.stop_event, final_evaluation_stop), self.curriculum.stage,
+                        self.killer_trainer.step_count,
+                    )
                 if assessment is not None:
                     try:
                         arena_step, arena_stats, killer_stats = assessment.result()
@@ -967,6 +1005,9 @@ class GomokuTrainer:
                     except Exception as error:
                         print(f"Final Arena worker failed: {error!r}")
                     assessment = None
+                if self.stop_event.is_set():
+                    _save_state_on_exit("Interrupted during final evaluation", is_completed=False)
+                    return
                 print("=" * 115)
                 print(f"Training completed. Checkpoint directory {self.save_dir}")
                 print("=" * 115)
@@ -1093,6 +1134,7 @@ class GomokuTrainer:
                 "is_interrupted": is_interrupted,
                 "is_training_completed": is_training_completed,
                 "round_retraining": self.round_retraining,
+                "teacher_revision": self.teacher_revision,
                 "model_state_dict": raw_state_dict,
                 "optimizer_state_dict": self.optimizer.state_dict(),
                 "scheduler_state_dict": self.scheduler.state_dict() if self.scheduler is not None else None,

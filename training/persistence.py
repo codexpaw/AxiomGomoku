@@ -33,6 +33,25 @@ def atomic_file(path, mode):
         Path(temporary.name).unlink(missing_ok=True)
 
 
+@contextmanager
+def training_writer(directory):
+    """One process may update one checkpoint directory; OS releases on exit."""
+    path = Path(directory) / ".training.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+b") as handle:
+        handle.seek(0)
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise RuntimeError(f"Another trainer already owns {path.parent}") from exc
+        yield
+
+
 def save_torch(data, path, *, pickle_protocol=2):
     with atomic_file(path, "wb") as output:
         torch.save(data, output, pickle_protocol=pickle_protocol)
@@ -129,7 +148,8 @@ def checkpoint_round_state(checkpoint, requested_steps):
     if type(total) is not int or type(current) is not int or not 0 <= current <= total or total <= 0:
         return requested_steps, 0, False, False
     complete = current == total and checkpoint.get("is_training_completed") is True
-    return total, current, complete, current < total
+    interrupted = current < total or checkpoint.get("is_training_completed") is False
+    return total, current, complete, interrupted
 
 
 def model_sync_pairs(destination, source):

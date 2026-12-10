@@ -43,7 +43,7 @@ class BoardExport(nn.Module):
                              self.model.rope_2d._rotate_half(right)), dim=-1)
         return torch.cat((q[..., :2 * axis] * self.cosine + rotated * self.sine, tail), dim=-1)
 
-    def forward(self, features):
+    def trunk(self, features):
         raw = features.flatten(2).transpose(1, 2)
         stem = self.model.token_stem
         if isinstance(stem, GomokuConvStem):
@@ -76,8 +76,11 @@ class BoardExport(nn.Module):
             mixed = (attention @ v).transpose(1, 2).reshape(-1, self.cells, a.hidden_size)
             x = x + a.out_proj(mixed * a.attn_gate(h).sigmoid())
             x = x + layer.ffn(norm(layer.norm2, x))
-        x = norm(self.model.final_norm, x)
-        legal = raw[..., 7] > 0.5
+        return norm(self.model.final_norm, x)
+
+    def forward(self, features):
+        x = self.trunk(features)
+        legal = features[:, 7].flatten(1) > 0.5
         policy = self.model.policy_head(x).squeeze(-1).masked_fill(~legal, -1e9).softmax(dim=-1)
         _, value_pool = self.model.value_readout_head.dense(x, self.size, self.size)
         _, wdl, _ = self.model._wdl(value_pool)

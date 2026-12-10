@@ -696,6 +696,8 @@ struct MCGSNode {
     int in_flight = 0;
     int distance = 0;
     int proof_move = -1;
+    int expert_move = -1;
+    float expert_beta = 0.0f;
     float evaluation = 0;
     float q = 0;
     float q2 = 0;
@@ -1461,7 +1463,7 @@ class FastMCGSEngine {
 
     void apply_prediction(const std::vector<Leaf>& batch, const PreparedBatch& tensors,
                           int tensor_size, float blend, const py::object& callback,
-                          bool wait_bg = false) {
+                          bool wait_bg = false, bool at_root = false) {
         if (batch.empty()) return;
         const int count = (int)batch.size();
         const int n = batch.front().board.size;
@@ -1470,12 +1472,22 @@ class FastMCGSEngine {
 
         // The Python tuple must be released while the GIL is still held; a bare
         // py::tuple local would decref after the acquire scope ends.
-        torch::Tensor policy, value;
+        torch::Tensor policy, value, tactical_hint;
         {
             py::gil_scoped_acquire acquire;
             try {
-                py::tuple result = callback(tensors.features, tensors.masks).cast<py::tuple>();
-                TORCH_CHECK(result.size() == 2, "MCGS callback must return policy and value");
+                py::tuple result = (py::hasattr(callback, "_tactical_expert")
+                    ? callback(tensors.features, tensors.masks, at_root)
+                    : callback(tensors.features, tensors.masks)).cast<py::tuple>();
+                TORCH_CHECK(result.size() == 2 || result.size() == 3,
+                    "MCGS callback must return policy, value and optionally tactical hints");
+                if (result.size() == 3) {
+                    tactical_hint = result[2].cast<torch::Tensor>().contiguous();
+                    TORCH_CHECK(tactical_hint.device().is_cpu() &&
+                        tactical_hint.scalar_type() == torch::kFloat32 &&
+                        tactical_hint.dim() == 2 && tactical_hint.size(0) == count &&
+                        tactical_hint.size(1) == 2, "Invalid tactical hint tensor (expected CPU float32 B x 2)");
+                }
                 policy = result[0].cast<torch::Tensor>().contiguous();
                 value = result[1].cast<torch::Tensor>().contiguous();
             } catch (...) {
@@ -1506,9 +1518,41 @@ class FastMCGSEngine {
                     raw[r * n + c] = prob;
                 }
             }
-            if (blend < 1) leaf.board.compute_reachability(spatial.data());
-            expand(leaf.index, leaf.mask, raw.data(), v[i], blend < 1 ? spatial.data() : nullptr,
-                   blend, leaf.complete_actions);
+            auto& node = nodes[leaf.index];
+            const bool was_expanded = node.expanded;
+            if (!was_expanded) {
+                if (blend < 1) leaf.board.compute_reachability(spatial.data());
+                expand(leaf.index, leaf.mask, raw.data(), v[i], blend < 1 ? spatial.data() : nullptr,
+                       blend, leaf.complete_actions);
+            }
+            if (!tactical_hint.defined() || (!at_root && was_expanded) ||
+                node.proven != Proven::Unknown || node.edge_count <= 1) continue;
+            const auto* hint = tactical_hint.data_ptr<float>() + i * 2;
+            int move = -1;
+            if (std::isfinite(hint[0]) && hint[0] >= 0 && hint[0] < cells && std::trunc(hint[0]) == hint[0]) {
+                const int t = int(hint[0]), r = t / tensor_size - offset, c = t % tensor_size - offset;
+                if (r >= 0 && r < n && c >= 0 && c < n) move = r * n + c;
+            }
+            int slot = -1;
+            for (int j = 0; j < node.edge_count; ++j) {
+                const auto& e = edges[node.first_edge + j];
+                if (e.move == move && (e.target < 0 || nodes[e.target].proven != Proven::Win)) slot = j;
+            }
+            const float beta = slot >= 0 && std::isfinite(hint[1])
+                ? std::clamp(hint[1], 0.0f, at_root ? 0.25f : 0.10f) : 0.0f;
+            if (beta > 0 || node.expert_beta > 0) {
+                for (int j = 0; j < node.edge_count; ++j) {
+                    auto& e = edges[node.first_edge + j];
+                    const float base = std::max(0.0f,
+                        (e.prior - (e.move == node.expert_move ? node.expert_beta : 0.0f)) /
+                        (1.0f - node.expert_beta));
+                    e.prior = (1.0f - beta) * base + (j == slot ? beta : 0.0f);
+                }
+                node.expert_beta = beta;
+                node.expert_move = beta > 0 ? move : -1;
+                node.frontier_first = node.frontier_second = -2;
+                refresh(leaf.index);
+            }
         }
         evaluations += count;
     }
@@ -1611,17 +1655,19 @@ class FastMCGSEngine {
         thread_local std::mt19937 random(std::random_device{}());
         std::vector<float> root_noise;
         std::vector<int> forced;
+        const bool expert_root = !tactical && has_callback && py::hasattr(callback, "_tactical_expert");
 
         {
             py::gil_scoped_release release;
-            if (!nodes[root].expanded) {
+            if (!nodes[root].expanded || (expert_root && nodes[root].proven == Proven::Unknown &&
+                                            nodes[root].edge_count > 1)) {
                 auto leaf = prepare_leaf(root, board.transformed(root_transform), tactical);
                 if (!leaf.mask.empty()) {
                     if (has_callback) {
                         std::vector<Leaf> single;
                         single.push_back(std::move(leaf));
                         auto tensors = prepare_tensors(single, tensor_size, tactical);
-                        apply_prediction(single, tensors, tensor_size, blend, callback);
+                        apply_prediction(single, tensors, tensor_size, blend, callback, false, true);
                     } else {
                         expand(leaf.index, leaf.mask, nullptr, 0, nullptr, 1, leaf.complete_actions);
                     }
@@ -1824,16 +1870,18 @@ public:
         std::vector<float> improved_probs(n * n, 0.0f);
         int chosen_move = -1;
         float root_val = 0.0f;
+        const bool expert_root = py::hasattr(callback, "_tactical_expert");
 
         {
             py::gil_scoped_release release;
-            const auto root_leaf = nodes[root].expanded ? Leaf{root, board, {}, {}}
+            const bool reconsider = expert_root && nodes[root].proven == Proven::Unknown && nodes[root].edge_count > 1;
+            const auto root_leaf = nodes[root].expanded && !reconsider ? Leaf{root, board, {}, {}}
                 : prepare_leaf(root, board.transformed(last_transform), false);
             if (!root_leaf.mask.empty()) {
                 std::vector<Leaf> single;
                 single.push_back(root_leaf);
                 auto tensors = prepare_tensors(single, tensor_size, false);
-                apply_prediction(single, tensors, tensor_size, blend, callback);
+                apply_prediction(single, tensors, tensor_size, blend, callback, false, true);
             }
 
             stop.check();
@@ -1888,6 +1936,13 @@ public:
                 m = std::min<int>(m, active.size());
                 std::partial_sort(active.begin(), active.begin() + m, active.end(),
                     [&](int a, int b) { return (logits[a] + gumbels[a]) > (logits[b] + gumbels[b]); });
+                if (m > 0 && nodes[root].expert_beta > 0.10f) {
+                    const auto favorite = std::find_if(active.begin(), active.end(), [&](int i) {
+                        return edges[root_first_edge + i].move == nodes[root].expert_move;
+                    });
+                    if (favorite != active.end() && favorite >= active.begin() + m)
+                        std::iter_swap(favorite, active.begin() + m - 1);
+                }
                 active.resize(m);
 
                 // 2. Sequential Halving across ceil(log2(m)) phases
@@ -2031,7 +2086,11 @@ public:
                     const auto& e = edges[root_first_edge + i];
                     const float q = (e.visits > 0 && e.target >= 0)
                         ? -discount_gamma * nodes[e.target].q : v_mix;
-                    improved_logits[i] = logits[i] + sigma_scale * (0.5f * (q + 1.0f));
+                    // A teacher suggestion without a completed visit is not itself a training label.
+                    const float label_prior = e.visits > 0 ? e.prior :
+                        (e.prior - (e.move == nodes[root].expert_move ? nodes[root].expert_beta : 0.0f)) /
+                        (1.0f - nodes[root].expert_beta);
+                    improved_logits[i] = std::log(std::max(1e-7f, label_prior)) + sigma_scale * (0.5f * (q + 1.0f));
                     max_l = std::max(max_l, improved_logits[i]);
                     if (fallback < 0 || improved_logits[i] + gumbels[i] >
                         improved_logits[fallback] + gumbels[fallback]) fallback = i;
@@ -2334,6 +2393,7 @@ public:
 };
 
 PYBIND11_MODULE(mcgs_fast_ext, m) {
+    m.attr("TACTICAL_EXPERT_ABI") = 1;
     py::register_local_exception<SearchCancelled>(m, "SearchCancelled", PyExc_RuntimeError);
     py::class_<FastBoard>(m, "FastBoard", py::module_local())
         .def(py::init<int>(), py::arg("size") = 15)
